@@ -1403,7 +1403,7 @@ namespace BMS_Protocol_Simulator
                 else if (cid2 == "61") // 2.2 获取电池组系统运行模拟量信息 (Page 14-16, 26项, 49字节 / 98 HEX字符)
                 {
                     int uVoltMv = (int)Math.Max(0, Math.Min(65535, Math.Round(model.Voltage * 1000)));
-                    // 电流: 2 字节有符号整数, 精度 0.01A (10mA) / 0.1A (PDF page 14: Accuracy 2, Page 15: 0x61A8 = 25000 -> 25.00A)
+                    // 电流: 2 字节有符号整数, 精度 0.01A (10mA, PDF p.14 Accuracy 2, 与 3KU/6KU 固件解析一致)
                     short sCurr10Ma = (short)Math.Max(-32768, Math.Min(32767, Math.Round(model.Current * 100)));
                     byte uSoc = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOC)));
                     byte uSoh = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOH)));
@@ -1502,12 +1502,12 @@ namespace BMS_Protocol_Simulator
                     ushort uCvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CVVoltage * 1000)));
                     // 2. 放电电压建议下限 (mV, Accuracy 3, 支持 6KU/3KU 标准对齐)
                     ushort uCutoffMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CutoffVoltage * 1000)));
-                    // 3. 最大充电电流 (10mA / 0.01A: 当禁止充电或处于任何保护时强制输出 0A)
+                    // 3. 最大充电电流 (0.1A / 100mA, PDF p.19 Accuracy 1, 与 3KU/6KU 一致: 当禁止充电或处于任何保护时强制输出 0A)
                     bool canCharge = model.CanCharge;
-                    ushort uMaxChg = (ushort)(canCharge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 100))) : 0);
-                    // 4. 最大放电电流 (10mA: 当禁止放电或处于任何保护时强制输出 0A)
+                    ushort uMaxChg = (ushort)(canCharge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 10))) : 0);
+                    // 4. 最大放电电流 (0.1A / 100mA, PDF p.19 Accuracy 1, 与 6KU 一致: 当禁止放电或处于任何保护时强制输出 0A)
                     bool canDischarge = model.CanDischarge;
-                    ushort uMaxDis = (ushort)(canDischarge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 100))) : 0);
+                    ushort uMaxDis = (ushort)(canDischarge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 10))) : 0);
 
                     // 5. 充放电状态字 (1 字节):
                     // Bit 7: Charge enable (1: yes; 0: request stop charge)
@@ -1640,12 +1640,12 @@ namespace BMS_Protocol_Simulator
                     ushort cellCutoffMv = 2500;
                     ushort chgHtKelvin = (ushort)(550 + 2731);
                     ushort chgLtKelvin = (ushort)(0 + 2731);
-                    ushort maxChg10Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 100)));
+                    ushort maxChg100Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 10)));
                     ushort batOvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round((model.CVVoltage + 1.0) * 1000)));
                     ushort batUvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CutoffVoltage * 1000)));
                     ushort disHtKelvin = (ushort)(600 + 2731);
                     ushort disLtKelvin = (ushort)(-100 + 2731);
-                    ushort maxDis10Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 100)));
+                    ushort maxDis100Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 10)));
 
                     StringBuilder sb = new StringBuilder();
                     sb.Append(cellOvMv.ToString("X4"));
@@ -1653,12 +1653,12 @@ namespace BMS_Protocol_Simulator
                     sb.Append(cellCutoffMv.ToString("X4"));
                     sb.Append(chgHtKelvin.ToString("X4"));
                     sb.Append(chgLtKelvin.ToString("X4"));
-                    sb.Append(maxChg10Ma.ToString("X4"));
+                    sb.Append(maxChg100Ma.ToString("X4"));
                     sb.Append(batOvMv.ToString("X4"));
                     sb.Append(batUvMv.ToString("X4"));
                     sb.Append(disHtKelvin.ToString("X4"));
                     sb.Append(disLtKelvin.ToString("X4"));
-                    sb.Append(maxDis10Ma.ToString("X4"));
+                    sb.Append(maxDis100Ma.ToString("X4"));
 
                     infoData = sb.ToString();
                     decodedInfo = string.Format("[PYLON-47H Pack Config] 响应单包参数: CV={0:F2}V, 限流={1:F1}A", model.CVVoltage, model.MaxChargeCurrent);
@@ -1793,10 +1793,25 @@ namespace BMS_Protocol_Simulator
                     if (info.Length >= tempOffset42 + 2)
                     {
                         int tempCount42 = 0;
-                        int.TryParse(info.Substring(tempOffset42, 2), System.Globalization.NumberStyles.HexNumber, null, out tempCount42);
+                        bool tempParsed42 = int.TryParse(info.Substring(tempOffset42, 2), System.Globalization.NumberStyles.HexNumber, null, out tempCount42);
                         int currOffset42 = tempOffset42 + 2 + tempCount42 * 4;
+                        int tailLen42 = info.Length - currOffset42;
+                        bool cellsValid42 = false;
+                        if (tempParsed42 && tempCount42 > 0 && tempCount42 <= 16 && tailLen42 >= 20 && tailLen42 <= 36 && (tailLen42 % 2 == 0))
+                        {
+                            cellsValid42 = true;
+                            for (int c = 0; c < cellCount; c++)
+                            {
+                                ushort cMv;
+                                if (!ushort.TryParse(info.Substring(cellOffset + 2 + c * 4, 4), System.Globalization.NumberStyles.HexNumber, null, out cMv) || cMv < 500 || cMv > 5500)
+                                {
+                                    cellsValid42 = false;
+                                    break;
+                                }
+                            }
+                        }
 
-                        if (tempCount42 <= 16 && info.Length >= currOffset42 + 20)
+                        if (cellsValid42)
                         {
                             // 提取温度均值
                             if (tempCount42 > 0)
@@ -1866,10 +1881,28 @@ namespace BMS_Protocol_Simulator
                     if (info.Length >= tempOffset44 + 2)
                     {
                         int tempCount44 = 0;
-                        int.TryParse(info.Substring(tempOffset44, 2), System.Globalization.NumberStyles.HexNumber, null, out tempCount44);
+                        bool tempParsed44 = int.TryParse(info.Substring(tempOffset44, 2), System.Globalization.NumberStyles.HexNumber, null, out tempCount44);
                         int statusOffset44 = tempOffset44 + 2 + tempCount44 * 2;
+                        int tailLen44 = info.Length - statusOffset44;
+                        bool alarmsValid44 = false;
+                        if (tempParsed44 && tempCount44 > 0 && tempCount44 <= 16 && tailLen44 >= 4 && tailLen44 <= 24 && (tailLen44 % 2 == 0))
+                        {
+                            alarmsValid44 = true;
+                            for (int c = 0; c < cellCount && alarmsValid44; c++)
+                            {
+                                byte cb;
+                                if (!byte.TryParse(info.Substring(cellOffset + 2 + c * 2, 2), System.Globalization.NumberStyles.HexNumber, null, out cb) || (cb > 0x03 && cb != 0xF0))
+                                    alarmsValid44 = false;
+                            }
+                            for (int t = 0; t < tempCount44 && alarmsValid44; t++)
+                            {
+                                byte tb;
+                                if (!byte.TryParse(info.Substring(tempOffset44 + 2 + t * 2, 2), System.Globalization.NumberStyles.HexNumber, null, out tb) || (tb > 0x03 && tb != 0xF0))
+                                    alarmsValid44 = false;
+                            }
+                        }
 
-                        if (tempCount44 <= 16 && info.Length >= statusOffset44 + 4)
+                        if (alarmsValid44)
                         {
                             bool cellOvWarn = false, cellUvWarn = false;
                             for (int c = 0; c < cellCount; c++)
@@ -1996,7 +2029,7 @@ namespace BMS_Protocol_Simulator
                 {
                     int offset = (infoLen == 20 || info.Length >= 20) ? 2 : 0;
                     ushort uCvMv, uCutoffMv;
-                    short sChg10Ma, sDis10Ma;
+                    short sChg100Ma, sDis100Ma;
                     byte statusByte;
 
                     if (ushort.TryParse(info.Substring(offset + 0, 4), System.Globalization.NumberStyles.HexNumber, null, out uCvMv) && uCvMv > 0)
@@ -2005,11 +2038,11 @@ namespace BMS_Protocol_Simulator
                     if (ushort.TryParse(info.Substring(offset + 4, 4), System.Globalization.NumberStyles.HexNumber, null, out uCutoffMv) && uCutoffMv > 0)
                         model.CutoffVoltage = uCutoffMv / 1000.0;
 
-                    if (short.TryParse(info.Substring(offset + 8, 4), System.Globalization.NumberStyles.HexNumber, null, out sChg10Ma))
-                        model.MaxChargeCurrent = Math.Abs((double)sChg10Ma) / 100.0;
+                    if (short.TryParse(info.Substring(offset + 8, 4), System.Globalization.NumberStyles.HexNumber, null, out sChg100Ma))
+                        model.MaxChargeCurrent = Math.Abs((double)sChg100Ma) / 10.0;
 
-                    if (short.TryParse(info.Substring(offset + 12, 4), System.Globalization.NumberStyles.HexNumber, null, out sDis10Ma))
-                        model.MaxDischargeCurrent = Math.Abs((double)sDis10Ma) / 100.0;
+                    if (short.TryParse(info.Substring(offset + 12, 4), System.Globalization.NumberStyles.HexNumber, null, out sDis100Ma))
+                        model.MaxDischargeCurrent = Math.Abs((double)sDis100Ma) / 10.0;
 
                     if (byte.TryParse(info.Substring(offset + 16, 2), System.Globalization.NumberStyles.HexNumber, null, out statusByte))
                     {
