@@ -518,6 +518,132 @@ namespace BMS_Protocol_Simulator
             totalLen -= consumeCount;
         }
 
+        internal static byte[] TryExtractSlaveFrame(byte[] rxBuf, ref int rxLen, long idleMs, out bool resetIdle)
+        {
+            resetIdle = false;
+            if (rxBuf == null || rxLen <= 0) return null;
+
+            byte[] currentFrame = null;
+
+            // 1. 查找合法的 Pylontech ASCII 帧候选 ('~' 后跟纯 ASCII Hex 字符并以 '\r' 结尾)
+            int soiIndex = -1;
+            for (int i = 0; i < rxLen; i++)
+            {
+                if (rxBuf[i] == (byte)'~' && IsValidPylonCandidate(rxBuf, i, rxLen))
+                {
+                    soiIndex = i;
+                    break;
+                }
+            }
+
+            // 2. 查找合法的 Modbus RTU 查询帧 (8 字节 0x03/0x04 或 4 字节 0x11 读设备信息)
+            int mbIdx = -1;
+            int mbFrameLen = 0;
+            for (int i = 0; i < rxLen; i++)
+            {
+                if (i <= rxLen - 8 && (rxBuf[i + 1] == 0x03 || rxBuf[i + 1] == 0x04) && ModbusCrc.Check(rxBuf, 8, i))
+                {
+                    mbIdx = i;
+                    mbFrameLen = 8;
+                    break;
+                }
+                if (i <= rxLen - 4 && rxBuf[i] <= 15 && rxBuf[i + 1] == 0x11 && ModbusCrc.Check(rxBuf, 4, i))
+                {
+                    mbIdx = i;
+                    mbFrameLen = 4;
+                    break;
+                }
+            }
+
+            // 3. 查找合法的 JBD V12 查询帧 (0xDD 起始，0x77 结束，可带 0~4 字节透传 CALLBACK_ID)
+            int jbdIdx = -1;
+            int jbdFrameLen = 0;
+            for (int i = 0; i < rxLen; i++)
+            {
+                if (rxBuf[i] == 0xDD)
+                {
+                    int coreLen, cbLen;
+                    if (JbdChecksum.VerifyRequest(rxBuf, i, rxLen - i, out coreLen, out cbLen))
+                    {
+                        if (rxLen - i == coreLen && idleMs < 15)
+                        {
+                            break;
+                        }
+                        jbdIdx = i;
+                        jbdFrameLen = coreLen + cbLen;
+                        break;
+                    }
+                }
+            }
+
+            // 比较哪个合法协议帧最先出现，优先提取最先到达的完整帧
+            int earliest = -1;
+            int earliestType = 0; // 1: Modbus, 2: Pylon, 3: JBD
+
+            if (mbIdx >= 0) { earliest = mbIdx; earliestType = 1; }
+            if (soiIndex >= 0 && (earliest < 0 || soiIndex < earliest)) { earliest = soiIndex; earliestType = 2; }
+            if (jbdIdx >= 0 && (earliest < 0 || jbdIdx < earliest)) { earliest = jbdIdx; earliestType = 3; }
+
+            if (earliestType == 1) // Modbus RTU
+            {
+                if (mbIdx > 0) ShiftBuffer(rxBuf, ref rxLen, mbIdx);
+                currentFrame = new byte[mbFrameLen];
+                Array.Copy(rxBuf, 0, currentFrame, 0, mbFrameLen);
+                ShiftBuffer(rxBuf, ref rxLen, mbFrameLen);
+            }
+            else if (earliestType == 3) // JBD V12
+            {
+                if (jbdIdx > 0) ShiftBuffer(rxBuf, ref rxLen, jbdIdx);
+                currentFrame = new byte[jbdFrameLen];
+                Array.Copy(rxBuf, 0, currentFrame, 0, jbdFrameLen);
+                ShiftBuffer(rxBuf, ref rxLen, jbdFrameLen);
+            }
+            else if (earliestType == 2 || soiIndex >= 0)
+            {
+                int eoiIndex = -1;
+                for (int i = soiIndex; i < rxLen; i++)
+                {
+                    if (rxBuf[i] == 0x0D) { eoiIndex = i; break; }
+                }
+
+                if (eoiIndex >= 0)
+                {
+                    if (soiIndex > 0)
+                    {
+                        ShiftBuffer(rxBuf, ref rxLen, soiIndex);
+                        eoiIndex -= soiIndex;
+                    }
+
+                    int frameLen = eoiIndex + 1;
+                    currentFrame = new byte[frameLen];
+                    Array.Copy(rxBuf, 0, currentFrame, 0, frameLen);
+                    ShiftBuffer(rxBuf, ref rxLen, frameLen);
+                }
+                else if (soiIndex > 0)
+                {
+                    ShiftBuffer(rxBuf, ref rxLen, soiIndex);
+                }
+                else if (idleMs >= 250)
+                {
+                    ShiftBuffer(rxBuf, ref rxLen, 1);
+                    resetIdle = true;
+                }
+            }
+            else if (rxLen > 0 && rxBuf[0] == 0xDD && idleMs >= 250)
+            {
+                ShiftBuffer(rxBuf, ref rxLen, 1);
+                resetIdle = true;
+            }
+            else if (rxLen > 0 && idleMs >= 35)
+            {
+                currentFrame = new byte[rxLen];
+                Array.Copy(rxBuf, 0, currentFrame, 0, rxLen);
+                rxLen = 0;
+            }
+
+            return currentFrame;
+        }
+
         internal static byte[] TryExtractMasterResponseFrame(byte[] rxBuf, ref int rxLen, IBmsProtocolHandler handler, long idleMs)
         {
             if (rxBuf == null || rxLen <= 0 || handler == null) return null;
@@ -771,122 +897,11 @@ namespace BMS_Protocol_Simulator
                         // 分包解帧检测与超时处理 (外置于 bytesToRead，确保静默超时也能解出帧或清理残包)
                         while (rxLen > 0 && IsSessionActive(session))
                         {
-                            byte[] currentFrame = null;
-
-                            // 1. 查找合法的 Pylontech ASCII 帧候选 ('~' 后跟纯 ASCII Hex 字符并以 '\r' 结尾)
-                            int soiIndex = -1;
-                            for (int i = 0; i < rxLen; i++)
+                            bool resetSlaveIdle;
+                            byte[] currentFrame = TryExtractSlaveFrame(rxBuf, ref rxLen, swIdle.ElapsedMilliseconds, out resetSlaveIdle);
+                            if (resetSlaveIdle)
                             {
-                                if (rxBuf[i] == (byte)'~' && IsValidPylonCandidate(rxBuf, i, rxLen))
-                                {
-                                    soiIndex = i;
-                                    break;
-                                }
-                            }
-
-                            // 2. 查找合法的 Modbus RTU 查询帧 (8 字节 0x03/0x04 或 4 字节 0x11 读设备信息)
-                            int mbIdx = -1;
-                            int mbFrameLen = 0;
-                            for (int i = 0; i < rxLen; i++)
-                            {
-                                if (i <= rxLen - 8 && (rxBuf[i + 1] == 0x03 || rxBuf[i + 1] == 0x04) && ModbusCrc.Check(rxBuf, 8, i))
-                                {
-                                    mbIdx = i;
-                                    mbFrameLen = 8;
-                                    break;
-                                }
-                                if (i <= rxLen - 4 && rxBuf[i] <= 15 && rxBuf[i + 1] == 0x11 && ModbusCrc.Check(rxBuf, 4, i))
-                                {
-                                    mbIdx = i;
-                                    mbFrameLen = 4;
-                                    break;
-                                }
-                            }
-
-                            // 3. 查找合法的 JBD V12 查询帧 (0xDD 起始，0x77 结束，可带 0~4 字节透传 CALLBACK_ID)
-                            int jbdIdx = -1;
-                            int jbdFrameLen = 0;
-                            for (int i = 0; i < rxLen; i++)
-                            {
-                                if (rxBuf[i] == 0xDD)
-                                {
-                                    int coreLen, cbLen;
-                                    if (JbdChecksum.VerifyRequest(rxBuf, i, rxLen - i, out coreLen, out cbLen))
-                                    {
-                                        if (rxLen - i == coreLen && swIdle.ElapsedMilliseconds < 15)
-                                        {
-                                            break;
-                                        }
-                                        jbdIdx = i;
-                                        jbdFrameLen = coreLen + cbLen;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            // 比较哪个合法协议帧最先出现，优先提取最先到达的完整帧
-                            int earliest = -1;
-                            int earliestType = 0; // 1: Modbus, 2: Pylon, 3: JBD
-
-                            if (mbIdx >= 0) { earliest = mbIdx; earliestType = 1; }
-                            if (soiIndex >= 0 && (earliest < 0 || soiIndex < earliest)) { earliest = soiIndex; earliestType = 2; }
-                            if (jbdIdx >= 0 && (earliest < 0 || jbdIdx < earliest)) { earliest = jbdIdx; earliestType = 3; }
-
-                            if (earliestType == 1) // Modbus RTU
-                            {
-                                if (mbIdx > 0) ShiftBuffer(rxBuf, ref rxLen, mbIdx);
-                                currentFrame = new byte[mbFrameLen];
-                                Array.Copy(rxBuf, 0, currentFrame, 0, mbFrameLen);
-                                ShiftBuffer(rxBuf, ref rxLen, mbFrameLen);
-                            }
-                            else if (earliestType == 3) // JBD V12
-                            {
-                                if (jbdIdx > 0) ShiftBuffer(rxBuf, ref rxLen, jbdIdx);
-                                currentFrame = new byte[jbdFrameLen];
-                                Array.Copy(rxBuf, 0, currentFrame, 0, jbdFrameLen);
-                                ShiftBuffer(rxBuf, ref rxLen, jbdFrameLen);
-                            }
-                            else if (earliestType == 2 || soiIndex >= 0)
-                            {
-                                int eoiIndex = -1;
-                                for (int i = soiIndex; i < rxLen; i++)
-                                {
-                                    if (rxBuf[i] == 0x0D) { eoiIndex = i; break; }
-                                }
-
-                                if (eoiIndex >= 0)
-                                {
-                                    if (soiIndex > 0)
-                                    {
-                                        ShiftBuffer(rxBuf, ref rxLen, soiIndex);
-                                        eoiIndex -= soiIndex;
-                                    }
-
-                                    int frameLen = eoiIndex + 1;
-                                    currentFrame = new byte[frameLen];
-                                    Array.Copy(rxBuf, 0, currentFrame, 0, frameLen);
-                                    ShiftBuffer(rxBuf, ref rxLen, frameLen);
-                                }
-                                else if (soiIndex > 0)
-                                {
-                                    ShiftBuffer(rxBuf, ref rxLen, soiIndex);
-                                }
-                                else if (swIdle.ElapsedMilliseconds >= 250)
-                                {
-                                    ShiftBuffer(rxBuf, ref rxLen, 1);
-                                    swIdle.Restart();
-                                }
-                            }
-                            else if (rxLen > 0 && rxBuf[0] == 0xDD && swIdle.ElapsedMilliseconds >= 250)
-                            {
-                                ShiftBuffer(rxBuf, ref rxLen, 1);
                                 swIdle.Restart();
-                            }
-                            else if (rxLen > 0 && swIdle.ElapsedMilliseconds >= 35)
-                            {
-                                currentFrame = new byte[rxLen];
-                                Array.Copy(rxBuf, 0, currentFrame, 0, rxLen);
-                                rxLen = 0;
                             }
 
                             if (currentFrame == null)

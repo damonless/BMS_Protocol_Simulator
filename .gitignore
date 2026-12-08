@@ -2,3 +2,5 @@
 BMS_Protocol_Simulator.exe
 bms_default_config.ini
 *.pdf
+tests/*.exe
+tests/*.pdb

@@ -16,8 +16,8 @@ artifact: single-file BMS_Protocol_Simulator.exe (< 500 KB)
 
 | 卡片 | 阶段 | 核心交付 | 覆盖缺陷 | 状态 | 预估增量 | 里程碑门禁 | Commit SHA |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: |
-| **C0** | P0 | 冻结 `Q1–Q7` 与 `H1–H9`、落盘本计划书、打基线 Tag | — | Done | ~490L 文档 | **Gate 1 蓝图冻结** | *本次提交* |
-| **C1** | P1 | 修复 `build.bat` 退出码 + 零依赖 C# 测试脚手架 (`tests\`) + 纯函数校验接缝 | `D-C01` | Pending | ~350L | 编译+空跑通过 | — |
+| **C0** | P0 | 冻结 `Q1–Q7` 与 `H1–H9`、落盘本计划书、打基线 Tag | — | Done | ~490L 文档 | **Gate 1 蓝图冻结** | `4092963` |
+| **C1** | P1 | 修复 `build.bat` 退出码 + 零依赖 C# 测试脚手架 (`tests\`) + 纯函数校验接缝 | `D-C01` | Done | ~350L | 编译+空跑通过 | *本次提交* |
 | **C2** | P1 | 从机双流解帧器、延时精度、AutoAdapt 竞态、单 ID 日志与串口生命周期加固 | `D-C02..C04, C07..C10` | Pending | ~320L | Suites 1–2 通过 | — |
 | **C3a** | P1 | 从机 Modbus 三协议 PDF 合规修复（CVTE / Growatt / Voltronic，严守 H5–H8） | `D-S01..S13` | Pending | ~450L | Suite 1+3 通过 | — |
 | **C3b** | P1 | 从机 Pylontech V3.6 / Shengyang / JBD 合规修复（含 JBD `0xFB` P0 反转修复） | `D-S14..S20` | Pending | ~420L | Suite 1+3 通过 | — |
