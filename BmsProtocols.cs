@@ -223,28 +223,83 @@ namespace BMS_Protocol_Simulator
             get { return "CVTE (Modbus RTU)"; }
         }
 
+        private static short ClampInt16(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded >= 32767.0) return short.MaxValue;
+            if (rounded <= -32768.0) return short.MinValue;
+            return (short)rounded;
+        }
+
+        private static byte[] BuildWriteMultipleAck(byte id, ushort regStart, ushort regCount)
+        {
+            byte[] ack = new byte[8];
+            ack[0] = id;
+            ack[1] = 0x10;
+            ack[2] = (byte)(regStart >> 8);
+            ack[3] = (byte)(regStart & 0xFF);
+            ack[4] = (byte)(regCount >> 8);
+            ack[5] = (byte)(regCount & 0xFF);
+            ushort crc = ModbusCrc.Calculate(ack, 6);
+            ack[6] = (byte)(crc >> 8);
+            ack[7] = (byte)(crc & 0xFF);
+            return ack;
+        }
+
         public bool TryProcessQuery(byte[] rxBuffer, int rxLength, BmsDataModel model, bool replyAllIds, int specificId, out byte[] txResponse, out string decodedInfo)
         {
             txResponse = null;
             decodedInfo = "";
 
-            if (rxLength != 8) return false;
-            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
+            if (rxBuffer == null || rxLength < 8) return false;
 
             byte id = rxBuffer[0];
             byte cmd = rxBuffer[1];
+            if (id < 0x01 || id > 0x0F) return false;
+
             ushort regStart = (ushort)((rxBuffer[2] << 8) | rxBuffer[3]);
             ushort regCount = (ushort)((rxBuffer[4] << 8) | rxBuffer[5]);
+
+            if (cmd == 0x10)
+            {
+                if (rxLength < 11) return false;
+                byte byteLen = rxBuffer[6];
+                if (regCount == 0 || regCount > 123 || byteLen != regCount * 2 || rxLength != 9 + byteLen)
+                    return false;
+                if (!ModbusCrc.Check(rxBuffer, rxLength))
+                    return false;
+
+                int endWriteReg = regStart + regCount - 1;
+                bool isValidWriteAddr = (regStart == 0x00C8 && regCount == 1) ||
+                                        (regStart >= 0x0080 && endWriteReg <= 0x00C6);
+                if (!isValidWriteAddr)
+                    return false;
+
+                if (!replyAllIds && id != specificId)
+                {
+                    decodedInfo = string.Format("收到对 ID:{0:X2} 的写请求 (已按单包规则忽略)", id);
+                    return false;
+                }
+
+                txResponse = BuildWriteMultipleAck(id, regStart, regCount);
+                decodedInfo = string.Format("[CVTE] 应答 ID:{0:X2} 写(0x10) 0x{1:X4} ({2}寄存器) ACK", id, regStart, regCount);
+                return true;
+            }
+
+            if (rxLength != 8) return false;
+            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
 
             if (cmd != 0x03 || regCount == 0 || regCount > 100)
                 return false;
 
+            int endReg = regStart + regCount - 1;
+
             // CVTE 协议合法寄存器起始地址范围过滤 (防止误响应 Voltronic 0x0030/0x0060/0x0070 或 Growatt 0x0001 len 35 / 0x0014 len 15，使逆变器产生 56 通信丢失告警):
-            bool isValidCvteAddr = (regStart >= 0x0011 && regStart <= 0x0013 && regCount <= 3) ||
-                                   (regStart >= 0x001C && regStart <= 0x001F && regCount <= 4) ||
-                                   (regStart >= 0x0020 && regStart <= 0x0036 && regStart != 0x0030 && regCount <= 23) ||
-                                   (regStart >= 0x0040 && regStart <= 0x005A && regCount <= 27) ||
-                                   (regStart >= 0x0060 && regStart <= 0x006E && regCount <= 15 && !(regStart == 0x0060 && regCount == 10));
+            bool isValidCvteAddr = (regStart >= 0x0001 && endReg <= 0x0010) ||
+                                   (regStart >= 0x0011 && endReg <= 0x001F) ||
+                                   (regStart >= 0x0020 && endReg <= 0x0036 && !(regStart == 0x0030 && regCount == 6) && !(regStart == 0x0026 && regCount == 10) && !(regStart == 0x0025 && regCount == 11)) ||
+                                   (regStart >= 0x0040 && endReg <= 0x005A && !(regStart == 0x0040 && regCount == 11) && !(regStart == 0x0050 && regCount == 6)) ||
+                                   (regStart >= 0x0060 && endReg <= 0x006E && !(regStart == 0x0060 && regCount == 10));
             if (!isValidCvteAddr)
                 return false;
 
@@ -291,6 +346,15 @@ namespace BMS_Protocol_Simulator
         {
             switch (regAddress)
             {
+                case 0x0001: return 0x4356; // SN: "CVTEBMS000000001" (32B, 无效填充0x0000, PDF Page 5)
+                case 0x0002: return 0x5445;
+                case 0x0003: return 0x424D;
+                case 0x0004: return 0x5330;
+                case 0x0005: return 0x3030;
+                case 0x0006: return 0x3030;
+                case 0x0007: return 0x3030;
+                case 0x0008: return 0x3031;
+
                 case 0x0011: // MCU 软件版本 (V1.3, PDF Page 6)
                     return 0x0103;
 
@@ -336,12 +400,10 @@ namespace BMS_Protocol_Simulator
                     return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.Voltage * 100)));
 
                 case 0x0022: // 电池电流 (10mA, 有符号: 0x0000~0x7FFF充电, 0x8000~0xFFFF放电, PDF Page 8-9)
-                    short sCurr = (short)Math.Round(model.Current * 100);
-                    return (ushort)sCurr;
+                    return (ushort)ClampInt16(model.Current * 100);
 
                 case 0x0023: // 电芯最高温度 (1°C, 有符号, PDF Page 7)
-                    short sTemp = (short)Math.Round(model.Temperature);
-                    return (ushort)sTemp;
+                    return (ushort)ClampInt16(model.Temperature);
 
                 case 0x0024: // SOC (1%, PDF Page 7)
                     return (ushort)Math.Max(0, Math.Min(100, (int)Math.Round(model.SOC)));
@@ -365,7 +427,7 @@ namespace BMS_Protocol_Simulator
                     if (model.ProtSoftStart) err |= 0x0100;    // Bit 8: 软启动保护
                     return err;
 
-                case 0x0028: // 警告信息 (Warning, PDF Page 9-10)
+                case 0x0028: // 警告信息 (Warning, PDF Page 9-10; Bit6~15 预留)
                     ushort warn = 0;
                     if (model.WarnSingleOverVolt || model.WarnGlobalOverVolt) warn |= 0x0001; // Bit 0: 过压警告
                     if (model.WarnSingleUnderVolt || model.WarnGlobalUnderVolt) warn |= 0x0002; // Bit 1: 欠压警告
@@ -373,7 +435,6 @@ namespace BMS_Protocol_Simulator
                     if (model.WarnHighTemp) warn |= 0x0008;    // Bit 3: 高温警告
                     if (model.WarnLowTemp) warn |= 0x0010;     // Bit 4: 低温警告
                     if (model.WarnVoltDiff) warn |= 0x0020;    // Bit 5: 压差警告
-                    if (model.WarnLowCapacity) warn |= 0x0040; // Bit 6: 电池低电量告警
                     return warn;
 
                 case 0x0029: // 最大充电电流 (10mA, PDF Page 7)
@@ -424,13 +485,13 @@ namespace BMS_Protocol_Simulator
                     }
 
                 case 0x0033: // 单芯最高温度 (℃, PDF Page 8)
-                    return (ushort)((short)Math.Round(model.Temperature));
+                    return (ushort)ClampInt16(model.Temperature);
 
                 case 0x0034: // 单芯最高温度位号
                     return 1;
 
                 case 0x0035: // 单芯最低温度 (℃, PDF Page 8)
-                    return (ushort)((short)Math.Round(model.Temperature - 1));
+                    return (ushort)ClampInt16(model.Temperature - 1);
 
                 case 0x0036: // 单芯最低温度位号
                     return 2;
@@ -442,7 +503,7 @@ namespace BMS_Protocol_Simulator
                 case 0x0061: // MOS 1 温度 (℃, PDF Page 11)
                 case 0x0062: // MOS 2 温度 (℃, PDF Page 11)
                 case 0x0063: // MOS 3 温度 (℃, PDF Page 11)
-                    return (ushort)((short)Math.Round(model.Temperature));
+                    return (ushort)ClampInt16(model.Temperature);
 
                 case 0x0064: // 电芯 NTC 个数 (个, PDF Page 11)
                     return 4;
@@ -459,10 +520,14 @@ namespace BMS_Protocol_Simulator
                             return model.GetCellMillivolts(cellIdx - 1, nCells, out maxMv, out minMv);
                         }
                     }
-                    // 默认多 NTC 温度填充 0x0065~0x006E
-                    if (regAddress >= 0x0065 && regAddress <= 0x006E)
+                    // 4 路有效电芯 NTC 温度 (0x0065~0x0068，0x0066 与 0x0035/0x0036=2 一致), 未接探头 0x0069~0x006E 填 0x0000
+                    if (regAddress == 0x0066)
                     {
-                        return (ushort)((short)Math.Round(model.Temperature));
+                        return (ushort)ClampInt16(model.Temperature - 1);
+                    }
+                    if (regAddress >= 0x0065 && regAddress <= 0x0068)
+                    {
+                        return (ushort)ClampInt16(model.Temperature);
                     }
                     return 0x0000;
             }
@@ -586,27 +651,90 @@ namespace BMS_Protocol_Simulator
             get { return "GROWATT (Modbus RTU)"; }
         }
 
+        private static short ClampInt16(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded >= 32767.0) return short.MaxValue;
+            if (rounded <= -32768.0) return short.MinValue;
+            return (short)rounded;
+        }
+
+        private static ushort BuildGrowattErrorCode(BmsDataModel model)
+        {
+            ushort err = 0;
+            if (model.ProtOverCurrent) { err |= (1 << 0); err |= (1 << 11); }  // Bit 0: OCD (放电过流), Bit 11: OCC (充电过流)
+            if (model.ProtShortCircuit) err |= (1 << 1);                       // Bit 1: SCD (放电短路)
+            if (model.ProtOverVolt) err |= (1 << 2);                          // Bit 2: OV (总压/单体过压)
+            if (model.ProtUnderVolt) err |= (1 << 3);                         // Bit 3: UV (总压/单体欠压)
+            if (model.ProtHighTemp) { err |= (1 << 4); err |= (1 << 5); err |= (1 << 12); err |= (1 << 13); } // Bit 4: OTD, Bit 5: OTC, Bit 12: MOS OT, Bit 13: 环境 OT
+            if (model.ProtUnderTemp) { err |= (1 << 6); err |= (1 << 7); err |= (1 << 14); } // Bit 6: UTD, Bit 7: UTC, Bit 14: 环境 UT
+            if (model.ProtSoftStart) err |= (1 << 8);                         // Bit 8: Soft start fail
+            if (model.ProtSystemFault) err |= (1 << 9);                       // Bit 9: Permanent Fault
+            if (model.WarnVoltDiff) err |= (1 << 10);                         // Bit 10: Delta V Fail
+            return err;
+        }
+
         public bool TryProcessQuery(byte[] rxBuffer, int rxLength, BmsDataModel model, bool replyAllIds, int specificId, out byte[] txResponse, out string decodedInfo)
         {
             txResponse = null;
             decodedInfo = "";
 
-            if (rxLength != 8) return false;
-            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
+            if (rxBuffer == null || rxLength < 8) return false;
 
             byte id = rxBuffer[0];
             byte cmd = rxBuffer[1];
             ushort regStart = (ushort)((rxBuffer[2] << 8) | rxBuffer[3]);
             ushort regCount = (ushort)((rxBuffer[4] << 8) | rxBuffer[5]);
 
+            if (cmd == 0x10)
+            {
+                if (rxLength < 11) return false;
+                byte byteLen = rxBuffer[6];
+                if (regCount == 0 || regCount > 123 || byteLen != regCount * 2 || rxLength != 9 + byteLen)
+                    return false;
+                if (!ModbusCrc.Check(rxBuffer, rxLength))
+                    return false;
+
+                int endWriteReg = regStart + regCount - 1;
+                if (regStart < 0x0001 || endWriteReg > 0x0052)
+                    return false;
+
+                if (!replyAllIds && id != specificId)
+                {
+                    decodedInfo = string.Format("收到对 ID:{0:X2} 的写请求 (已按单包规则忽略)", id);
+                    return false;
+                }
+
+                byte[] ack = new byte[8];
+                ack[0] = id;
+                ack[1] = 0x10;
+                ack[2] = (byte)(regStart >> 8);
+                ack[3] = (byte)(regStart & 0xFF);
+                ack[4] = (byte)(regCount >> 8);
+                ack[5] = (byte)(regCount & 0xFF);
+                ushort ackCrc = ModbusCrc.Calculate(ack, 6);
+                ack[6] = (byte)(ackCrc >> 8);
+                ack[7] = (byte)(ackCrc & 0xFF);
+
+                txResponse = ack;
+                decodedInfo = string.Format("[GROWATT] 应答 ID:{0:X2} 写(0x10) 0x{1:X4} ({2}寄存器) ACK", id, regStart, regCount);
+                return true;
+            }
+
+            if (rxLength != 8) return false;
+            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
+
             if (cmd != 0x03 || regCount == 0 || regCount > 120)
                 return false;
 
-            // Growatt 协议合法寄存器起始地址范围过滤 (严格限定古瑞瓦特协议定义的轮询分段，防止误响应 Voltronic 0x0030/0x0060/0x0070 或 CVTE 0x0020 len 12，使逆变器产生 56 通信丢失告警):
-            bool isValidGrowattAddr = (regStart == 0x0001 && regCount <= 45) ||
-                                      (regStart >= 0x0010 && regStart <= 0x0014 && regCount <= 26) ||
-                                      (regStart >= 0x0015 && regStart <= 0x0029 && regCount <= 2) ||
-                                      (regStart == 0x0071 && regCount <= 16);
+            int endReg = regStart + regCount - 1;
+
+            // Growatt 协议合法寄存器起始地址范围过滤 (严格守 H6 防串线：排除 CVTE 0x0020 len 12/13/14/23 / 0x0040 len 12 / 0x0001 len 16 与 Voltronic 0x0030/0x0040 len 11/0x0050 len 6/0x0060/0x0070 len 3/5):
+            bool isValidGrowattAddr = (regStart == 0x0001 && regCount <= 45 && regCount != 16) ||
+                                      (regStart >= 0x0002 && endReg <= 0x0029 && !(regStart == 0x0020 && (regCount == 12 || regCount == 13 || regCount == 14 || regCount == 23))) ||
+                                      (regStart >= 0x0031 && endReg <= 0x0052 && !(regStart == 0x0040 && (regCount == 11 || regCount == 12))) ||
+                                      (regStart == 0x0070 && regCount == 1) ||
+                                      (regStart >= 0x0071 && endReg <= 0x0090);
             if (!isValidGrowattAddr)
                 return false;
 
@@ -651,6 +779,15 @@ namespace BMS_Protocol_Simulator
 
         private ushort GetGrowattRegisterValue(ushort regAddress, BmsDataModel model)
         {
+            if (regAddress >= 0x0031 && regAddress <= 0x0052)
+            {
+                return GetGrowattRegisterValue((ushort)(regAddress - 0x0030), model);
+            }
+            if (regAddress >= 0x0081 && regAddress <= 0x0090)
+            {
+                return GetGrowattRegisterValue((ushort)(regAddress - 0x0010), model);
+            }
+
             switch (regAddress)
             {
                 // ── Spec Query 区域 (0x0001 ~ 0x000F, PDF Page 6-7) ──
@@ -672,7 +809,7 @@ namespace BMS_Protocol_Simulator
 
                 // ── Status Query 区域 (0x0010 ~ 0x0030, PDF Page 8-15) ──
                 case 0x0010: // Gauge IC Current (10mA, PDF Page 8)
-                    return (ushort)((short)Math.Round(model.Current * 100));
+                    return (ushort)ClampInt16(model.Current * 100);
 
                 case 0x0011: return 0x0000; // Date & Time Lo
                 case 0x0012: return 0x0000; // Date & Time Hi
@@ -683,9 +820,9 @@ namespace BMS_Protocol_Simulator
                     else if (model.Current < -0.05) status |= 0x0003; // 11: discharging
                     else status |= 0x0001;                            // 01: stand by
 
-                    if (model.HasProtection)
+                    if (BuildGrowattErrorCode(model) != 0)
                     {
-                        status |= (1 << 2); // Bit 2: Error bit flag
+                        status |= (1 << 2); // Bit 2: Error bit flag (H8: 只要 0x0014 非 0 即置 1)
                     }
                     if (model.StatusBalancing) status |= (1 << 3);      // Bit 3: Cell balance PF status
                     if (model.StatusSleep) status |= (1 << 4);          // Bit 4: Sleep status
@@ -697,17 +834,7 @@ namespace BMS_Protocol_Simulator
                     return status;
 
                 case 0x0014: // Error Code (PDF Page 8, 10-11)
-                    ushort err = 0;
-                    if (model.ProtOverCurrent) { err |= (1 << 0); err |= (1 << 11); }  // Bit 0: OCD (放电过流), Bit 11: OCC (充电过流)
-                    if (model.ProtShortCircuit) err |= (1 << 1);                       // Bit 1: SCD (放电短路，移除误置位欠压Bit 3)
-                    if (model.ProtOverVolt) err |= (1 << 2);                          // Bit 2: OV (总压/单体过压)
-                    if (model.ProtUnderVolt) err |= (1 << 3);                         // Bit 3: UV (总压/单体欠压)
-                    if (model.ProtHighTemp) { err |= (1 << 4); err |= (1 << 5); err |= (1 << 12); err |= (1 << 13); } // Bit 4: OTD, Bit 5: OTC, Bit 12: MOS OT, Bit 13: 环境 OT (3KU检测0x0030, 6KU全检测)
-                    if (model.ProtUnderTemp) { err |= (1 << 6); err |= (1 << 7); err |= (1 << 14); } // Bit 6: UTD, Bit 7: UTC, Bit 14: 环境 UT (3KU检测0x00C0, 6KU全检测)
-                    if (model.ProtSoftStart) err |= (1 << 8);                         // Bit 8: Soft start fail (软启动失败)
-                    if (model.ProtSystemFault) err |= (1 << 9);                       // Bit 9: Permanent Fault (永久故障)
-                    if (model.WarnVoltDiff) err |= (1 << 10);                         // Bit 10: Delta V Fail (压差故障)
-                    return err;
+                    return BuildGrowattErrorCode(model);
 
                 case 0x0015: // SOC (1%, PDF Page 8)
                     return (ushort)Math.Max(0, Math.Min(100, (int)Math.Round(model.SOC)));
@@ -716,11 +843,10 @@ namespace BMS_Protocol_Simulator
                     return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.Voltage * 100)));
 
                 case 0x0017: // Current (10mA, 有符号: 0x0000~0x7FFF充电正值, 0x8000~0xFFFF放电负值, PDF Page 8, 11)
-                    short sCurr = (short)Math.Round(model.Current * 100);
-                    return (ushort)sCurr;
+                    return (ushort)ClampInt16(model.Current * 100);
 
                 case 0x0018: // Temperature (-127~127°C, 有符号, PDF Page 8)
-                    short sTemp = (short)Math.Round(model.Temperature);
+                    short sTemp = (short)Math.Max(-127, Math.Min(127, (int)Math.Round(model.Temperature)));
                     return (ushort)sTemp;
 
                 case 0x0019: // Max Charge Current (10mA, PDF Page 8)
@@ -804,6 +930,9 @@ namespace BMS_Protocol_Simulator
 
                 case 0x0029: // Cell Series (PDF Page 9)
                     return (ushort)model.GetEffectiveCellCount();
+
+                case 0x0070: // Battery Group ID (PDF Page 14)
+                    return 0x0001;
 
                 default:
                     // 单体电压上报 0x0071 ~ 0x0080 (1mV, PDF Page 14-15)
@@ -985,27 +1114,72 @@ namespace BMS_Protocol_Simulator
             txResponse = null;
             decodedInfo = "";
 
-            if (rxLength != 8) return false;
-            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
+            if (rxBuffer == null || rxLength < 8) return false;
 
             byte id = rxBuffer[0];
             byte cmd = rxBuffer[1];
+            if (id < 1 || id > 16) return false;
+
             ushort regStart = (ushort)((rxBuffer[2] << 8) | rxBuffer[3]);
             ushort regCount = (ushort)((rxBuffer[4] << 8) | rxBuffer[5]);
 
+            if (cmd == 0x10)
+            {
+                if (rxLength < 11) return false;
+                byte byteLen = rxBuffer[6];
+                if (regCount == 0 || regCount > 123 || byteLen != regCount * 2 || rxLength != 9 + byteLen)
+                    return false;
+                if (!ModbusCrc.Check(rxBuffer, rxLength))
+                    return false;
+
+                int endWriteReg = regStart + regCount - 1;
+                bool isValidWriteAddr = (regStart >= 0x0070 && endWriteReg <= 0x0076) ||
+                                        (regStart >= 0x0030 && endWriteReg <= 0x0035) ||
+                                        (regStart >= 0x0060 && endWriteReg <= 0x0069) ||
+                                        (regStart >= 0x0001 && endWriteReg <= 0x0006);
+                if (!isValidWriteAddr)
+                    return false;
+
+                if (!replyAllIds && id != specificId)
+                {
+                    decodedInfo = string.Format("收到对 ID:{0:X2} 的写请求 (已按单包规则忽略)", id);
+                    return false;
+                }
+
+                byte[] ack = new byte[8];
+                ack[0] = id;
+                ack[1] = 0x10;
+                ack[2] = (byte)(regStart >> 8);
+                ack[3] = (byte)(regStart & 0xFF);
+                ack[4] = (byte)(regCount >> 8);
+                ack[5] = (byte)(regCount & 0xFF);
+                ushort ackCrc = ModbusCrc.Calculate(ack, 6);
+                ack[6] = (byte)(ackCrc >> 8);
+                ack[7] = (byte)(ackCrc & 0xFF);
+
+                txResponse = ack;
+                decodedInfo = string.Format("[VOLTRONIC] 应答 ID:{0:X2} 写(0x10) 0x{1:X4} ({2}寄存器) ACK", id, regStart, regCount);
+                return true;
+            }
+
+            if (rxLength != 8) return false;
+            if (!ModbusCrc.Check(rxBuffer, 8)) return false;
+
             if (cmd != 0x03 || regCount == 0 || regCount > 100) return false;
 
-            // Voltronic 协议合法寄存器起始地址范围过滤 (严格限定日月元协议定义的轮询分段，防止误响应 Growatt 0x0001 len 35 / 0x0014 len 15 或 CVTE 0x0020 len 12，使逆变器产生 56 通信丢失告警):
-            bool isValidVoltronicAddr = (regStart == 0x0030 && regCount <= 6) ||
-                                        (regStart == 0x0060 && regCount <= 10) ||
-                                        (regStart == 0x0070 && regCount <= 5) ||
-                                        (regStart == 0x0025 && regCount <= 11) ||
-                                        (regStart == 0x0026 && regCount <= 10) ||
-                                        (regStart == 0x0040 && regCount <= 11) ||
-                                        (regStart == 0x0050 && regCount <= 6) ||
-                                        (regStart == 0x0001 && regCount <= 2) ||
-                                        (regStart == 0x0010 && regCount == 1) ||
-                                        (regStart == 0x0011 && regCount <= 16);
+            int endReg = regStart + regCount - 1;
+
+            // Voltronic 协议合法寄存器起始地址范围过滤 (严格守 H6 防串线：排除 Growatt 0x0001 len 35 / 0x0014 len 15 / 0x0071 len 16 与 CVTE 0x0001 len 16 / 0x0020 len 12 / 0x0040 len 12 / 0x0060 len 15):
+            bool isValidVoltronicAddr = (regStart >= 0x0001 && endReg <= 0x0006) ||
+                                        (regStart == 0x0010 && endReg <= 0x0024) ||
+                                        (regStart == 0x0011 && regCount <= 20) ||
+                                        (regStart == 0x0025 && endReg <= 0x002F) ||
+                                        (regStart == 0x0026 && endReg <= 0x002F) ||
+                                        (regStart == 0x0030 && endReg <= 0x0035) ||
+                                        (regStart == 0x0040 && endReg <= 0x004A) ||
+                                        (regStart == 0x0050 && endReg <= 0x0055) ||
+                                        (regStart == 0x0060 && endReg <= 0x0069) ||
+                                        (regStart >= 0x0070 && endReg <= 0x0076);
             if (!isValidVoltronicAddr)
                 return false;
 
@@ -1059,20 +1233,24 @@ namespace BMS_Protocol_Simulator
                 // ── 1. 版本与电芯/温度总数 (0x0001~0x0025, PDF Page 3-4) ──
                 case 0x0001: return 0x0001; // Protocol Type
                 case 0x0002: return 0x0001; // Protocol Version
+                case 0x0003: return 0x0100; // BMS firmware version Hi (V1.0)
+                case 0x0004: return 0x0001; // BMS firmware version Lo (.0.1)
+                case 0x0005: return 0x0100; // BMS hardware version Hi (H1.0)
+                case 0x0006: return 0x0001; // BMS hardware version Lo (.0.1)
                 case 0x0010: return (ushort)model.GetEffectiveCellCount(); // Number of cell: L pcs
-                case 0x0025: return 4;      // Number of temperature sensor: M pcs (PDF Page 4)
+                case 0x0025: return 10;     // Number of temperature sensor: M pcs (H7: 保持10与0x0026..2F全有效一致防-273.1°C)
                 case 0x0040: return (ushort)model.GetEffectiveCellCount(); // Number of cell: L (PDF Page 5)
                 case 0x0050: return 4;      // Number of temperature sensor: M (PDF Page 5)
 
                 // ── 2. 模拟量状态查询组 (0x0030~0x0035, PDF Page 4) ──
                 case 0x0030: // Module charge current (0.1A)
-                    return (ushort)(model.Current > 0.05 ? Math.Round(model.Current * 10) : 0);
+                    return (ushort)Math.Max(0, Math.Min(65535, model.Current > 0.05 ? (int)Math.Round(model.Current * 10) : 0));
 
                 case 0x0031: // Module discharge current (0.1A, 正值)
-                    return (ushort)(model.Current < -0.05 ? Math.Round(-model.Current * 10) : 0);
+                    return (ushort)Math.Max(0, Math.Min(65535, model.Current < -0.05 ? (int)Math.Round(-model.Current * 10) : 0));
 
                 case 0x0032: // Module voltage (0.1V, e.g. 530 = 53.0V, 280 = 28.0V)
-                    return (ushort)Math.Round(model.Voltage * 10);
+                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.Voltage * 10)));
 
                 case 0x0033: // SOC (1%, 0~100)
                     return (ushort)Math.Max(0, Math.Min(100, (int)Math.Round(model.SOC)));
@@ -1086,11 +1264,15 @@ namespace BMS_Protocol_Simulator
                     return (ushort)(capMahLo & 0xFFFF);
 
                 // ── 3. 告警与保护状态字组 (0x0060~0x0069, 00H正常/01H偏低/02H偏高/F0H错误, PDF Page 5) ──
-                case 0x0060: // Module charge voltage state (02H: overvoltage)
-                    return (ushort)((model.WarnGlobalOverVolt || model.ProtOverVolt) ? 0x0002 : 0x0000);
+                case 0x0060: // Module charge voltage state (02H: overvoltage, F0H: other error)
+                    if (model.WarnGlobalOverVolt || model.ProtOverVolt) return 0x0002;
+                    if (model.ProtSystemFault) return 0x00F0;
+                    return 0x0000;
 
-                case 0x0061: // Module discharge voltage state (01H: undervoltage)
-                    return (ushort)((model.WarnGlobalUnderVolt || model.ProtUnderVolt) ? 0x0001 : 0x0000);
+                case 0x0061: // Module discharge voltage state (01H: undervoltage, F0H: other error)
+                    if (model.WarnGlobalUnderVolt || model.ProtUnderVolt) return 0x0001;
+                    if (model.ProtSystemFault) return 0x00F0;
+                    return 0x0000;
 
                 case 0x0062: // Cell charge voltage state (02H: single overvoltage)
                     return (ushort)((model.WarnSingleOverVolt || model.ProtOverVolt) ? 0x0002 : 0x0000);
@@ -1122,22 +1304,22 @@ namespace BMS_Protocol_Simulator
                     if (model.WarnLowTemp || model.ProtUnderTemp) return 0x0001;
                     return (ushort)((model.WarnHighTemp || model.ProtHighTemp) ? 0x0002 : 0x0000);
 
-                // ── 4. 充放电控制参数组 (0x0070~0x0074, PDF Page 5-6) ──
+                // ── 4. 充放电控制参数组 (0x0070~0x0076, PDF Page 5-6) ──
                 case 0x0070: // Charge voltage limit / CV Voltage (0.1V, PDF Page 5)
-                    return (ushort)Math.Max(0, (int)Math.Round(model.CVVoltage * 10));
+                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.CVVoltage * 10)));
 
                 case 0x0071: // Discharge voltage limit / Cutoff Voltage (0.1V, PDF Page 5)
-                    return (ushort)Math.Max(0, (int)Math.Round(model.CutoffVoltage * 10));
+                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.CutoffVoltage * 10)));
 
                 case 0x0072: // Charge current limit (0.1A, PDF Page 5)
                     if (!model.CanCharge)
                         return 0;
-                    return (ushort)Math.Max(0, (int)Math.Round(model.MaxChargeCurrent * 10));
+                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.MaxChargeCurrent * 10)));
 
                 case 0x0073: // Discharge current limit (0.1A, PDF Page 5)
                     if (!model.CanDischarge)
                         return 0;
-                    return (ushort)Math.Max(0, (int)Math.Round(model.MaxDischargeCurrent * 10));
+                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.MaxDischargeCurrent * 10)));
 
                 case 0x0074: // Charge, discharge status (PDF Page 5-6)
                     ushort vStatus = 0;
@@ -1147,13 +1329,24 @@ namespace BMS_Protocol_Simulator
                     if (model.StatusFullCharge) vStatus |= (1 << 3); // Bit 3: Full charge request (满充请求)
                     return vStatus;
 
+                case 0x0075: // Run time to empty Hi word (4B seconds, PDF Page 6)
+                case 0x0076: // Run time to empty Lo word
+                    {
+                        uint runSec = 0;
+                        if (model.Current < -0.05)
+                        {
+                            double rawSec = (model.RemainingCapacity / (-model.Current)) * 3600.0;
+                            runSec = (uint)Math.Max(0.0, Math.Min((double)uint.MaxValue, Math.Round(rawSec)));
+                        }
+                        return regAddress == 0x0075 ? (ushort)(runSec >> 16) : (ushort)(runSec & 0xFFFF);
+                    }
 
                 // ── 5. 温度传感器组 (0x0026~0x002F, 0.1K 开尔文温度, PDF Page 4) 与电芯状态 ──
                 default:
                     if (regAddress >= 0x0026 && regAddress <= 0x002F)
                     {
                         // 0.1K = (273.15 + Temperature) * 10
-                        return (ushort)Math.Round((273.15 + model.Temperature) * 10);
+                        return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round((273.15 + model.Temperature) * 10)));
                     }
                     if (regAddress >= 0x0011 && regAddress <= 0x0024)
                     {
@@ -1168,17 +1361,28 @@ namespace BMS_Protocol_Simulator
                     }
                     if (regAddress >= 0x0041 && regAddress <= 0x004A)
                     {
+                        int nCells = model.GetEffectiveCellCount();
                         byte cState = 0x00;
                         if (model.WarnSingleOverVolt || model.ProtOverVolt) cState = 0x02;
                         else if (model.WarnSingleUnderVolt || model.ProtUnderVolt) cState = 0x01;
-                        return (ushort)((cState << 8) | cState);
+                        int pairIdx = regAddress - 0x0041;
+                        int cellA = pairIdx * 2 + 1;
+                        int cellB = pairIdx * 2 + 2;
+                        byte hi = (cellA <= nCells) ? cState : (byte)0x00;
+                        byte lo = (cellB <= nCells) ? cState : (byte)0x00;
+                        return (ushort)((hi << 8) | lo);
                     }
                     if (regAddress >= 0x0051 && regAddress <= 0x0055)
                     {
                         byte tState = 0x00;
                         if (model.WarnHighTemp || model.ProtHighTemp) tState = 0x02;
                         else if (model.WarnLowTemp || model.ProtUnderTemp) tState = 0x01;
-                        return (ushort)((tState << 8) | tState);
+                        int pairIdx = regAddress - 0x0051;
+                        int sensorA = pairIdx * 2 + 1;
+                        int sensorB = pairIdx * 2 + 2;
+                        byte hi = (sensorA <= 4) ? tState : (byte)0x00;
+                        byte lo = (sensorB <= 4) ? tState : (byte)0x00;
+                        return (ushort)((hi << 8) | lo);
                     }
                     return 0x0000;
             }

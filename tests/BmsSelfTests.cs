@@ -22,6 +22,9 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite1_PylonChecksum_GoldenVectors", Suite1_PylonChecksum_GoldenVectors);
             RunTest("Suite1_JbdChecksum_GoldenVectors", Suite1_JbdChecksum_GoldenVectors);
             RunTest("Suite1_AllSixProtocols_SlaveSmoke", Suite1_AllSixProtocols_SlaveSmoke);
+            RunTest("Suite1_CvteSlave_PdfCompliance_And_H5", Suite1_CvteSlave_PdfCompliance_And_H5);
+            RunTest("Suite1_GrowattSlave_PdfCompliance_And_H8", Suite1_GrowattSlave_PdfCompliance_And_H8);
+            RunTest("Suite1_VoltronicSlave_PdfCompliance_And_H7", Suite1_VoltronicSlave_PdfCompliance_And_H7);
 
             // Suite 2: Framer Baseline Seams & C2 Adversarial Tests
             RunTest("Suite2_TryExtractSlaveFrame_CleanFrames", Suite2_TryExtractSlaveFrame_CleanFrames);
@@ -33,9 +36,10 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision", Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision);
             RunTest("Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig", Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig);
 
-            // Suite 3: BmsDataModel & INI Persistence
+            // Suite 3: BmsDataModel, INI Persistence & Cross-Protocol Isolation
             RunTest("Suite3_BmsDataModel_ProfilesAndProtection", Suite3_BmsDataModel_ProfilesAndProtection);
             RunTest("Suite3_SimulatorDefaultsConfig_IniRoundTrip", Suite3_SimulatorDefaultsConfig_IniRoundTrip);
+            RunTest("Suite3_ModbusThreeProtocols_CrossIsolation_H6_Fault56", Suite3_ModbusThreeProtocols_CrossIsolation_H6_Fault56);
 
             // Suite 5: ParameterValidator, H9 & Interlocks
             RunTest("Suite5_ParameterValidator_CoreBounds", Suite5_ParameterValidator_CoreBounds);
@@ -223,6 +227,278 @@ namespace BMS_Protocol_Simulator
                 int rLen;
                 AssertTrue(rJbd != null && JbdChecksum.VerifyResponse(rJbd, 0, rJbd.Length, out rLen), "JBD 0x" + cmds[i].ToString("X2"));
             }
+        }
+
+        private static void AssertSlaveRejected(IBmsProtocolHandler handler, byte[] query, BmsDataModel model, int specificId, string msg)
+        {
+            byte[] tx;
+            string info;
+            bool ok = handler.TryProcessQuery(query, query.Length, model, true, specificId, out tx, out info);
+            AssertFalse(ok, "Expected rejection: " + msg);
+            AssertTrue(tx == null, "Expected null tx on rejection: " + msg);
+        }
+
+        private static ushort ReadBeU16(byte[] buf, int offset)
+        {
+            return (ushort)((buf[offset] << 8) | buf[offset + 1]);
+        }
+
+        private static void Suite1_CvteSlave_PdfCompliance_And_H5()
+        {
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. 0x0001 len 16 -> 32B SN ("CVTEBMS000000001" + 0x0000 padding)
+            byte[] snResp = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0001, 16), model, 1);
+            AssertEqual(37, snResp.Length, "CVTE SN 16-reg response len");
+            AssertTrue(ModbusCrc.Check(snResp, snResp.Length), "CVTE SN CRC");
+            AssertEqual("CVTEBMS000000001", Encoding.ASCII.GetString(snResp, 3, 16), "CVTE SN ASCII prefix");
+            for (int i = 8; i < 16; i++)
+            {
+                AssertEqual((ushort)0x0000, ReadBeU16(snResp, 3 + i * 2), "CVTE SN zero padding reg " + i);
+            }
+
+            // 2. 0x0022 current clamped to [-32768, 32767] (+400A -> 0x7FFF, -400A -> 0x8000)
+            model.Current = 400.0;
+            byte[] rPos = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0022, 1), model, 1);
+            AssertEqual((ushort)0x7FFF, ReadBeU16(rPos, 3), "CVTE +400A clamped to 0x7FFF");
+            model.Current = -400.0;
+            byte[] rNeg = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0022, 1), model, 1);
+            AssertEqual((ushort)0x8000, ReadBeU16(rNeg, 3), "CVTE -400A clamped to 0x8000");
+            model.Current = 0.0;
+
+            // 3. D-S03 & H5: 0x0028 Bit6 removed; 0x0027 Bit6 decoupling preserved
+            model.WarnLowCapacity = true;
+            model.WarnVoltDiff = true;
+            byte[] rWarn = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0027, 2), model, 1);
+            AssertEqual((ushort)0x0000, ReadBeU16(rWarn, 3), "H5: 0x0027 Bit6 stays 0 without ProtSystemFault");
+            AssertEqual((ushort)0x0020, ReadBeU16(rWarn, 5), "D-S03: 0x0028 Bit6 removed, only Bit5 set");
+
+            model.ProtSystemFault = true;
+            byte[] rFault = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0027, 1), model, 1);
+            AssertEqual((ushort)0x00C0, ReadBeU16(rFault, 3), "H5: ProtSystemFault + WarnVoltDiff sets 0x00C0");
+            model.ProtSystemFault = false;
+            model.WarnVoltDiff = false;
+            model.WarnLowCapacity = false;
+
+            // 4. D-S04: 0x10 write 0x00C8 ACK, reject Growatt 0x0013; allow 0x0030 single & 0x0011..1F cross-segment
+            byte[] wrC8 = BuildModbusWriteMultiple(1, 0x00C8, new ushort[] { 0x0001 });
+            byte[] ackC8 = InvokeSlaveQuery(cvte, wrC8, model, 1);
+            AssertEqual(8, ackC8.Length, "CVTE 0x10 0x00C8 ACK len");
+            AssertTrue(ModbusCrc.Check(ackC8, 8) && ackC8[1] == 0x10 && ReadBeU16(ackC8, 2) == 0x00C8, "CVTE 0x10 0x00C8 ACK content");
+            AssertSlaveRejected(cvte, BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 }), model, 1, "CVTE rejects Growatt 0x0013 write");
+
+            byte[] r30 = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0030, 1), model, 1);
+            AssertEqual(7, r30.Length, "CVTE 0x0030 single read allowed");
+            byte[] r11 = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0011, 15), model, 1);
+            AssertEqual(35, r11.Length, "CVTE 0x0011..0x001F cross-segment read");
+            AssertEqual((ushort)0x4356, ReadBeU16(r11, 3 + 11 * 2), "CVTE 0x001C 'CV'");
+
+            // 5. D-S05: 0x0060 len 15 -> 0x0064=4, 0x0066==0x0035==T-1, 0x0069..0x006E==0x0000; ID 0x00/0x10 rejected
+            model.Temperature = 28.0;
+            byte[] r60 = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0060, 15), model, 1);
+            byte[] r35 = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0035, 1), model, 1);
+            AssertEqual((ushort)4, ReadBeU16(r60, 3 + 4 * 2), "CVTE 0x0064=4");
+            AssertEqual(ReadBeU16(r35, 3), ReadBeU16(r60, 3 + 6 * 2), "CVTE 0x0066 matches 0x0035 (T-1)");
+            for (int reg = 0x0069; reg <= 0x006E; reg++)
+            {
+                AssertEqual((ushort)0x0000, ReadBeU16(r60, 3 + (reg - 0x0060) * 2), "CVTE unused NTC 0x" + reg.ToString("X4") + "=0");
+            }
+            AssertSlaveRejected(cvte, BuildModbusRead(0, 0x03, 0x0020, 12), model, 1, "CVTE rejects ID 0x00");
+            AssertSlaveRejected(cvte, BuildModbusRead(0x10, 0x03, 0x0020, 12), model, 1, "CVTE rejects ID 0x10");
+        }
+
+        private static void Suite1_GrowattSlave_PdfCompliance_And_H8()
+        {
+            GrowattModbusHandler grw = new GrowattModbusHandler();
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. D-S06: 0x10 handshake
+            byte[] hs = BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 });
+            byte[] hsAck = InvokeSlaveQuery(grw, hs, model, 1);
+            AssertEqual(8, hsAck.Length, "Growatt 0x10 handshake ACK len");
+            AssertTrue(ModbusCrc.Check(hsAck, 8) && hsAck[1] == 0x10 && ReadBeU16(hsAck, 2) == 0x0013, "Growatt 0x10 handshake ACK");
+
+            // 2. D-S07: 0x0025..0x0029 (len 5)
+            model.CellCount = 15;
+            byte[] r25 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0025, 5), model, 1);
+            AssertEqual(15, r25.Length, "Growatt 0x0025 len 5 response");
+            AssertEqual((ushort)15, ReadBeU16(r25, 3 + 4 * 2), "Growatt 0x0029 == CellCount");
+
+            // 3. D-S08 & D-S10: 0x0010/0x0017 current clamp & 0x0018 temp clamp
+            model.Current = 400.0;
+            model.Temperature = 150.0;
+            byte[] rPos = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0010, 9), model, 1);
+            AssertEqual((ushort)0x7FFF, ReadBeU16(rPos, 3), "Growatt 0x0010 +400A clamp");
+            AssertEqual((ushort)0x7FFF, ReadBeU16(rPos, 3 + 7 * 2), "Growatt 0x0017 +400A clamp");
+            AssertEqual((ushort)127, ReadBeU16(rPos, 3 + 8 * 2), "Growatt 0x0018 +150C clamp to 127");
+
+            model.Current = -400.0;
+            model.Temperature = -150.0;
+            byte[] rNeg = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0010, 9), model, 1);
+            AssertEqual((ushort)0x8000, ReadBeU16(rNeg, 3), "Growatt 0x0010 -400A clamp");
+            AssertEqual((ushort)0x8000, ReadBeU16(rNeg, 3 + 7 * 2), "Growatt 0x0017 -400A clamp");
+            AssertEqual(unchecked((ushort)(short)-127), ReadBeU16(rNeg, 3 + 8 * 2), "Growatt 0x0018 -150C clamp to -127");
+            model.Current = 0.0;
+            model.Temperature = 28.0;
+
+            // 4. D-S09 & H8: WarnVoltDiff alone sets 0x0014 Bit10 AND 0x0013 Bit2
+            model.WarnVoltDiff = true;
+            byte[] r13 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0013, 2), model, 1);
+            AssertTrue((ReadBeU16(r13, 3) & (1 << 2)) != 0, "H8: 0x0013 Bit2=1 when WarnVoltDiff=true");
+            AssertEqual((ushort)0x0400, ReadBeU16(r13, 5), "H8: 0x0014 Bit10=1");
+            model.WarnVoltDiff = false;
+
+            // 5. D-S10: sub-ranges & Pack 2 mirror
+            byte[] r02 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0002, 14), model, 1);
+            AssertEqual(33, r02.Length, "Growatt 0x0002 len 14");
+            byte[] r70 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0070, 1), model, 1);
+            AssertEqual((ushort)0x0001, ReadBeU16(r70, 3), "Growatt 0x0070 len 1");
+            byte[] r72 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0072, 4), model, 1);
+            AssertEqual(13, r72.Length, "Growatt 0x0072 len 4");
+            byte[] r16 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0016, 1), model, 1);
+            byte[] r31 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0031, 34), model, 1);
+            AssertEqual(ReadBeU16(r16, 3), ReadBeU16(r31, 3 + (0x0046 - 0x0031) * 2), "Growatt Pack 2 0x0046 mirrors 0x0016");
+            byte[] r81 = InvokeSlaveQuery(grw, BuildModbusRead(1, 0x03, 0x0081, 16), model, 1);
+            AssertEqual(37, r81.Length, "Growatt Pack 2 cells 0x0081 len 16");
+        }
+
+        private static void Suite1_VoltronicSlave_PdfCompliance_And_H7()
+        {
+            VoltronicModbusHandler volt = new VoltronicModbusHandler();
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. D-S11: 0x0001 len 6, 0x0010 len 21, 0x0011 len 20, 0x0075 len 2
+            byte[] r01 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0001, 6), model, 1);
+            AssertEqual(18, r01.Length, "Voltronic 0x0001 len 6");
+            AssertEqual((ushort)0x0100, ReadBeU16(r01, 4 + 2 * 2), "Voltronic 0x0003 FW Hi");
+
+            model.CellCount = 15;
+            byte[] r10 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0010, 21), model, 1);
+            AssertEqual(48, r10.Length, "Voltronic 0x0010 len 21 merged read");
+            AssertEqual((ushort)15, ReadBeU16(r10, 4), "Voltronic 0x0010 cell count=15");
+            AssertEqual((ushort)0x0000, ReadBeU16(r10, 4 + 16 * 2), "Voltronic unused cell 16=0x0000");
+
+            byte[] r11 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0011, 20), model, 1);
+            AssertEqual(46, r11.Length, "Voltronic 0x0011 len 20");
+
+            model.RemainingCapacity = 100.0;
+            model.Current = -20.0;
+            byte[] r75 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0075, 2), model, 1);
+            uint runSec = ((uint)ReadBeU16(r75, 4) << 16) | (uint)ReadBeU16(r75, 6);
+            AssertEqual((uint)18000, runSec, "Voltronic 0x0075..76 run time to empty = 18000s");
+            model.Current = 0.0;
+
+            // 2. D-S12 & H7: 15S cell states & 4-sensor temp states clear unused halves
+            model.WarnSingleOverVolt = true;
+            byte[] r40 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0040, 11), model, 1);
+            AssertEqual((ushort)0x0200, ReadBeU16(r40, 4 + 8 * 2), "Voltronic 15S 0x0048 == 0x0200");
+            AssertEqual((ushort)0x0000, ReadBeU16(r40, 4 + 9 * 2), "Voltronic 15S 0x0049 == 0x0000");
+            AssertEqual((ushort)0x0000, ReadBeU16(r40, 4 + 10 * 2), "Voltronic 15S 0x004A == 0x0000");
+            model.WarnSingleOverVolt = false;
+
+            model.WarnHighTemp = true;
+            byte[] r50 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0050, 6), model, 1);
+            AssertEqual((ushort)0x0202, ReadBeU16(r50, 4 + 1 * 2), "Voltronic 0x0051 == 0x0202");
+            AssertEqual((ushort)0x0202, ReadBeU16(r50, 4 + 2 * 2), "Voltronic 0x0052 == 0x0202");
+            AssertEqual((ushort)0x0000, ReadBeU16(r50, 4 + 3 * 2), "Voltronic 0x0053 == 0x0000");
+            AssertEqual((ushort)0x0000, ReadBeU16(r50, 4 + 5 * 2), "Voltronic 0x0055 == 0x0000");
+            model.WarnHighTemp = false;
+
+            // 3. H7: 0x0025==10 & 0x0026..0x002F all valid 0.1K
+            model.Temperature = 28.0;
+            byte[] r25 = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0025, 11), model, 1);
+            AssertEqual((ushort)10, ReadBeU16(r25, 4), "H7: Voltronic 0x0025 == 10");
+            for (int t = 1; t <= 10; t++)
+            {
+                AssertEqual((ushort)3012, ReadBeU16(r25, 4 + t * 2), "H7: Voltronic 0.1K temp sensor " + t);
+            }
+
+            // 4. H5/H7: 0x0074 keeps 0x00C0 and Bit4 decoupled; D-S13: 0x00F0, ID 1..16, 0x10 write
+            byte[] r74Norm = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0074, 1), model, 1);
+            AssertEqual((ushort)0x00C0, ReadBeU16(r74Norm, 4), "H7: Voltronic 0x0074 normal == 0x00C0");
+            model.StatusForceCharge = true;
+            byte[] r74Fc = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0074, 1), model, 1);
+            AssertEqual((ushort)0x00E0, ReadBeU16(r74Fc, 4), "H5: Voltronic 0x0074 ForceCharge sets Bit5 only (Bit4 decoupled)");
+            model.StatusForceCharge = false;
+
+            model.ProtSystemFault = true;
+            byte[] r60Sys = InvokeSlaveQuery(volt, BuildModbusRead(1, 0x03, 0x0060, 2), model, 1);
+            AssertEqual((ushort)0x00F0, ReadBeU16(r60Sys, 4), "Voltronic 0x0060 returns 0x00F0 on ProtSystemFault");
+            AssertEqual((ushort)0x00F0, ReadBeU16(r60Sys, 6), "Voltronic 0x0061 returns 0x00F0 on ProtSystemFault");
+            model.ProtSystemFault = false;
+
+            AssertSlaveRejected(volt, BuildModbusRead(0, 0x03, 0x0030, 6), model, 1, "Voltronic rejects ID 0");
+            AssertSlaveRejected(volt, BuildModbusRead(17, 0x03, 0x0030, 6), model, 1, "Voltronic rejects ID 17");
+            byte[] wr70 = BuildModbusWriteMultiple(1, 0x0070, new ushort[] { 560 });
+            byte[] ack70 = InvokeSlaveQuery(volt, wr70, model, 1);
+            AssertTrue(ack70.Length == 8 && ModbusCrc.Check(ack70, 8) && ack70[1] == 0x10, "Voltronic 0x10 0x0070 ACK");
+            AssertSlaveRejected(volt, BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 }), model, 1, "Voltronic rejects Growatt 0x0013 write");
+        }
+
+        private static void Suite3_ModbusThreeProtocols_CrossIsolation_H6_Fault56()
+        {
+            BmsDataModel model = new BmsDataModel();
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            GrowattModbusHandler grw = new GrowattModbusHandler();
+            VoltronicModbusHandler volt = new VoltronicModbusHandler();
+
+            byte[] cvte20_12 = BuildModbusRead(1, 0x03, 0x0020, 12);
+            byte[] cvte20_13 = BuildModbusRead(1, 0x03, 0x0020, 13);
+            byte[] cvte40_12 = BuildModbusRead(1, 0x03, 0x0040, 12);
+            byte[] cvte01_16 = BuildModbusRead(1, 0x03, 0x0001, 16);
+            byte[] cvte60_15 = BuildModbusRead(1, 0x03, 0x0060, 15);
+            byte[] cvteWrC8 = BuildModbusWriteMultiple(1, 0x00C8, new ushort[] { 1 });
+
+            byte[] grw14_15 = BuildModbusRead(1, 0x03, 0x0014, 15);
+            byte[] grw01_35 = BuildModbusRead(1, 0x03, 0x0001, 35);
+            byte[] grw71_16 = BuildModbusRead(1, 0x03, 0x0071, 16);
+            byte[] grwWr13 = BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0 });
+
+            byte[] volt30_6 = BuildModbusRead(1, 0x03, 0x0030, 6);
+            byte[] volt60_10 = BuildModbusRead(1, 0x03, 0x0060, 10);
+            byte[] volt70_3 = BuildModbusRead(1, 0x03, 0x0070, 3);
+            byte[] volt70_5 = BuildModbusRead(1, 0x03, 0x0070, 5);
+            byte[] volt26_10 = BuildModbusRead(1, 0x03, 0x0026, 10);
+            byte[] volt40_11 = BuildModbusRead(1, 0x03, 0x0040, 11);
+            byte[] volt50_6 = BuildModbusRead(1, 0x03, 0x0050, 6);
+
+            // CVTE rejects Growatt & Voltronic
+            AssertSlaveRejected(cvte, grw14_15, model, 1, "CVTE rejects Growatt 0x0014 len 15");
+            AssertSlaveRejected(cvte, grw01_35, model, 1, "CVTE rejects Growatt 0x0001 len 35");
+            AssertSlaveRejected(cvte, grwWr13, model, 1, "CVTE rejects Growatt 0x10 0x0013");
+            AssertSlaveRejected(cvte, volt30_6, model, 1, "CVTE rejects Voltronic 0x0030 len 6");
+            AssertSlaveRejected(cvte, volt60_10, model, 1, "CVTE rejects Voltronic 0x0060 len 10");
+            AssertSlaveRejected(cvte, volt70_3, model, 1, "CVTE rejects Voltronic 0x0070 len 3");
+            AssertSlaveRejected(cvte, volt70_5, model, 1, "CVTE rejects Voltronic 0x0070 len 5");
+            AssertSlaveRejected(cvte, volt26_10, model, 1, "CVTE rejects Voltronic 0x0026 len 10");
+            AssertSlaveRejected(cvte, volt40_11, model, 1, "CVTE rejects Voltronic 0x0040 len 11");
+            AssertSlaveRejected(cvte, volt50_6, model, 1, "CVTE rejects Voltronic 0x0050 len 6");
+
+            // Growatt rejects CVTE & Voltronic
+            AssertSlaveRejected(grw, cvte20_12, model, 1, "Growatt rejects CVTE 0x0020 len 12");
+            AssertSlaveRejected(grw, cvte20_13, model, 1, "Growatt rejects CVTE 0x0020 len 13");
+            AssertSlaveRejected(grw, cvte40_12, model, 1, "Growatt rejects CVTE 0x0040 len 12");
+            AssertSlaveRejected(grw, cvte01_16, model, 1, "Growatt rejects CVTE 0x0001 len 16");
+            AssertSlaveRejected(grw, cvteWrC8, model, 1, "Growatt rejects CVTE 0x10 0x00C8");
+            AssertSlaveRejected(grw, volt30_6, model, 1, "Growatt rejects Voltronic 0x0030 len 6");
+            AssertSlaveRejected(grw, volt60_10, model, 1, "Growatt rejects Voltronic 0x0060 len 10");
+            AssertSlaveRejected(grw, volt70_3, model, 1, "Growatt rejects Voltronic 0x0070 len 3");
+            AssertSlaveRejected(grw, volt70_5, model, 1, "Growatt rejects Voltronic 0x0070 len 5");
+            AssertSlaveRejected(grw, volt26_10, model, 1, "Growatt rejects Voltronic 0x0026 len 10");
+            AssertSlaveRejected(grw, volt40_11, model, 1, "Growatt rejects Voltronic 0x0040 len 11");
+            AssertSlaveRejected(grw, volt50_6, model, 1, "Growatt rejects Voltronic 0x0050 len 6");
+
+            // Voltronic rejects CVTE & Growatt
+            AssertSlaveRejected(volt, cvte20_12, model, 1, "Voltronic rejects CVTE 0x0020 len 12");
+            AssertSlaveRejected(volt, cvte40_12, model, 1, "Voltronic rejects CVTE 0x0040 len 12");
+            AssertSlaveRejected(volt, cvte01_16, model, 1, "Voltronic rejects CVTE 0x0001 len 16");
+            AssertSlaveRejected(volt, cvte60_15, model, 1, "Voltronic rejects CVTE 0x0060 len 15");
+            AssertSlaveRejected(volt, cvteWrC8, model, 1, "Voltronic rejects CVTE 0x10 0x00C8");
+            AssertSlaveRejected(volt, grw14_15, model, 1, "Voltronic rejects Growatt 0x0014 len 15");
+            AssertSlaveRejected(volt, grw01_35, model, 1, "Voltronic rejects Growatt 0x0001 len 35");
+            AssertSlaveRejected(volt, grw71_16, model, 1, "Voltronic rejects Growatt 0x0071 len 16");
+            AssertSlaveRejected(volt, grwWr13, model, 1, "Voltronic rejects Growatt 0x10 0x0013");
         }
 
         private static void Suite2_TryExtractSlaveFrame_CleanFrames()

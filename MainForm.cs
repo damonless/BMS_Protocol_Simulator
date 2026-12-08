@@ -2243,7 +2243,7 @@ namespace BMS_Protocol_Simulator
             if (chkBalance != null) chkBalance.Enabled = (idx == 0 || idx == 1 || idx == 5);
             if (chkSleep != null) chkSleep.Enabled = (idx == 0 || idx == 1);
             if (chkWarnVoltDiff != null) chkWarnVoltDiff.Enabled = (idx == 0 || idx == 1 || idx == 3 || idx == 5);
-            if (chkWarnLowCap != null) chkWarnLowCap.Enabled = (idx == 0 || idx == 1 || idx == 4 || idx == 5);
+            if (chkWarnLowCap != null) chkWarnLowCap.Enabled = (idx == 1 || idx == 4 || idx == 5);
             if (chkProtSoftStart != null) chkProtSoftStart.Enabled = (idx == 0 || idx == 1 || idx == 5);
         }
 
