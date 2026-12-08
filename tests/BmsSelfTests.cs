@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -46,6 +47,13 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite3_BmsDataModel_ProfilesAndProtection", Suite3_BmsDataModel_ProfilesAndProtection);
             RunTest("Suite3_SimulatorDefaultsConfig_IniRoundTrip", Suite3_SimulatorDefaultsConfig_IniRoundTrip);
             RunTest("Suite3_ModbusThreeProtocols_CrossIsolation_H6_Fault56", Suite3_ModbusThreeProtocols_CrossIsolation_H6_Fault56);
+
+            // Suite 4: Master Polling Engine, FakeLoopbackTransport, 4D Latency, RingBuffer & Scanner
+            RunTest("Suite4_MasterSnapshot_ZeroFakeDefaults_And_PartialFrameIsolation", Suite4_MasterSnapshot_ZeroFakeDefaults_And_PartialFrameIsolation);
+            RunTest("Suite4_Latency4D_Precision50ms_FragmentedFrame_And_P95Window", Suite4_Latency4D_Precision50ms_FragmentedFrame_And_P95Window);
+            RunTest("Suite4_CaptureRingBuffer_20000Bound_And_ZeroSilentDropAnomalies", Suite4_CaptureRingBuffer_20000Bound_And_ZeroSilentDropAnomalies);
+            RunTest("Suite4_MasterScanner_EchoRejection_JbdSingle_WrongId_AndCancel", Suite4_MasterScanner_EchoRejection_JbdSingle_WrongId_AndCancel);
+            RunTest("Suite4_MasterPollingEngine_EndToEnd_SixProtocols_Loopback", Suite4_MasterPollingEngine_EndToEnd_SixProtocols_Loopback);
 
             // Suite 5: ParameterValidator, H9 & Interlocks
             RunTest("Suite5_ParameterValidator_CoreBounds", Suite5_ParameterValidator_CoreBounds);
@@ -2076,6 +2084,755 @@ namespace BMS_Protocol_Simulator
             byte[] extG2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenG, 8, out resetIdle);
             AssertBytesEqual(req04, extG2, "Scenario G extracts completed Frame2 (7B)");
             AssertEqual(0, lenG, "Scenario G buffer empty");
+        }
+
+        // ─────────────────────────────────────────────────────────────────
+        // Suite 4: FakeLoopbackTransport & Master Engine Automation Tests
+        // ─────────────────────────────────────────────────────────────────
+
+        private sealed class ScheduledChunk
+        {
+            public int DelayMs;
+            public byte[] Bytes;
+
+            public ScheduledChunk(int delayMs, byte[] bytes)
+            {
+                DelayMs = delayMs;
+                Bytes = bytes;
+            }
+        }
+
+        private sealed class PendingChunk
+        {
+            public long DueTicks;
+            public byte[] Bytes;
+        }
+
+        private sealed class FakeLoopbackTransport : ISerialTransport
+        {
+            private readonly object _lock = new object();
+            private readonly Queue<byte> _readyBytes = new Queue<byte>();
+            private readonly Queue<PendingChunk> _pendingChunks = new Queue<PendingChunk>();
+            private readonly Queue<List<ScheduledChunk>> _queuedResponses = new Queue<List<ScheduledChunk>>();
+            private readonly List<byte[]> _txHistory = new List<byte[]>();
+
+            public bool IsOpen { get; set; }
+            public int BaudRate { get; set; }
+            public int DataBits { get; set; }
+            public Parity Parity { get; set; }
+            public StopBits StopBits { get; set; }
+            public int ReadTimeout { get; set; }
+            public Func<byte[], List<ScheduledChunk>> ResponseHandler { get; set; }
+
+            public FakeLoopbackTransport()
+            {
+                IsOpen = true;
+                BaudRate = 115200;
+                DataBits = 8;
+                Parity = Parity.None;
+                StopBits = StopBits.One;
+                ReadTimeout = 10;
+            }
+
+            public List<byte[]> TxHistory
+            {
+                get { lock (_lock) { return new List<byte[]>(_txHistory); } }
+            }
+
+            public void EnqueueNoise(byte[] noise)
+            {
+                if (noise == null || noise.Length == 0) return;
+                lock (_lock)
+                {
+                    for (int i = 0; i < noise.Length; i++) _readyBytes.Enqueue(noise[i]);
+                }
+            }
+
+            public void EnqueueResponse(params ScheduledChunk[] chunks)
+            {
+                List<ScheduledChunk> list = new List<ScheduledChunk>();
+                if (chunks != null)
+                {
+                    for (int i = 0; i < chunks.Length; i++)
+                    {
+                        if (chunks[i] != null) list.Add(chunks[i]);
+                    }
+                }
+                EnqueueResponse(list);
+            }
+
+            public void EnqueueResponse(List<ScheduledChunk> chunks)
+            {
+                lock (_lock)
+                {
+                    _queuedResponses.Enqueue(chunks ?? new List<ScheduledChunk>());
+                }
+            }
+
+            public int BytesToRead
+            {
+                get
+                {
+                    lock (_lock)
+                    {
+                        FlushDueChunksLocked(Stopwatch.GetTimestamp());
+                        return _readyBytes.Count;
+                    }
+                }
+            }
+
+            public void DiscardInBuffer()
+            {
+                lock (_lock)
+                {
+                    _readyBytes.Clear();
+                    _pendingChunks.Clear();
+                }
+            }
+
+            public void Write(byte[] buffer, int offset, int count)
+            {
+                if (!IsOpen) throw new InvalidOperationException("Port is closed.");
+                if (buffer == null) throw new ArgumentNullException("buffer");
+                if (offset < 0 || count < 0 || offset + count > buffer.Length) throw new ArgumentOutOfRangeException("count");
+
+                byte[] txCopy = new byte[count];
+                if (count > 0) Array.Copy(buffer, offset, txCopy, 0, count);
+
+                Func<byte[], List<ScheduledChunk>> handler;
+                List<ScheduledChunk> chunks = null;
+                lock (_lock)
+                {
+                    _txHistory.Add(txCopy);
+                    handler = ResponseHandler;
+                    if (handler == null && _queuedResponses.Count > 0)
+                    {
+                        chunks = _queuedResponses.Dequeue();
+                    }
+                }
+
+                if (handler != null)
+                {
+                    chunks = handler(txCopy);
+                }
+
+                if (chunks != null && chunks.Count > 0)
+                {
+                    long anchorTicks = Stopwatch.GetTimestamp();
+                    double ticksPerMs = Stopwatch.Frequency / 1000.0;
+                    lock (_lock)
+                    {
+                        for (int i = 0; i < chunks.Count; i++)
+                        {
+                            ScheduledChunk c = chunks[i];
+                            if (c == null) continue;
+                            if (c.DelayMs > 0)
+                            {
+                                anchorTicks += (long)Math.Round(c.DelayMs * ticksPerMs);
+                            }
+                            if (c.Bytes != null && c.Bytes.Length > 0)
+                            {
+                                _pendingChunks.Enqueue(new PendingChunk
+                                {
+                                    DueTicks = anchorTicks,
+                                    Bytes = (byte[])c.Bytes.Clone()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            public int Read(byte[] buffer, int offset, int count)
+            {
+                if (!IsOpen) throw new InvalidOperationException("Port is closed.");
+                if (buffer == null) throw new ArgumentNullException("buffer");
+                if (offset < 0 || count < 0 || offset + count > buffer.Length) throw new ArgumentOutOfRangeException("count");
+                if (count == 0) return 0;
+
+                int timeoutMs = ReadTimeout;
+                long timeoutTicks = timeoutMs > 0
+                    ? (long)Math.Round(timeoutMs * (Stopwatch.Frequency / 1000.0))
+                    : 0;
+                long callStartTicks = Stopwatch.GetTimestamp();
+
+                while (true)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    long waitTargetTicks;
+
+                    lock (_lock)
+                    {
+                        FlushDueChunksLocked(now);
+                        if (_readyBytes.Count > 0)
+                        {
+                            int n = Math.Min(count, _readyBytes.Count);
+                            for (int i = 0; i < n; i++) buffer[offset + i] = _readyBytes.Dequeue();
+                            return n;
+                        }
+
+                        if (timeoutMs == 0)
+                        {
+                            throw new TimeoutException("Read timed out.");
+                        }
+
+                        long deadlineTicks = timeoutMs > 0 ? (callStartTicks + timeoutTicks) : long.MaxValue;
+                        if (timeoutMs > 0 && now >= deadlineTicks)
+                        {
+                            throw new TimeoutException("Read timed out.");
+                        }
+
+                        if (_pendingChunks.Count > 0)
+                        {
+                            long nextDue = _pendingChunks.Peek().DueTicks;
+                            waitTargetTicks = Math.Min(nextDue, deadlineTicks);
+                        }
+                        else if (timeoutMs < 0)
+                        {
+                            throw new TimeoutException("No pending chunks for infinite read.");
+                        }
+                        else
+                        {
+                            waitTargetTicks = deadlineTicks;
+                        }
+                    }
+
+                    long remTicks = waitTargetTicks - Stopwatch.GetTimestamp();
+                    if (remTicks > 0)
+                    {
+                        double remMs = remTicks * 1000.0 / Stopwatch.Frequency;
+                        int sleepMs = (int)Math.Floor(remMs);
+                        if (sleepMs >= 1)
+                        {
+                            SerialCommManager.WaitAccurateDelayMs(sleepMs, null);
+                        }
+                        while (Stopwatch.GetTimestamp() < waitTargetTicks)
+                        {
+                            Thread.SpinWait(50);
+                        }
+                    }
+                }
+            }
+
+            private void FlushDueChunksLocked(long nowTicks)
+            {
+                while (_pendingChunks.Count > 0 && _pendingChunks.Peek().DueTicks <= nowTicks)
+                {
+                    PendingChunk pc = _pendingChunks.Dequeue();
+                    if (pc.Bytes != null)
+                    {
+                        for (int i = 0; i < pc.Bytes.Length; i++) _readyBytes.Enqueue(pc.Bytes[i]);
+                    }
+                }
+            }
+        }
+
+        private static void AssertFreshSnapshotEmpty(MasterTelemetrySnapshot snap)
+        {
+            AssertFalse(snap.HasAnyTelemetry, "Fresh snapshot HasAnyTelemetry == false");
+            AssertFalse(snap.Voltage.HasValue, "Voltage.HasValue == false");
+            AssertFalse(snap.Current.HasValue, "Current.HasValue == false");
+            AssertFalse(snap.Temperature.HasValue, "Temperature.HasValue == false");
+            AssertFalse(snap.SOC.HasValue, "SOC.HasValue == false");
+            AssertFalse(snap.SOH.HasValue, "SOH.HasValue == false");
+            AssertFalse(snap.RemainingCapacity.HasValue, "RemainingCapacity.HasValue == false");
+            AssertFalse(snap.FullCapacity.HasValue, "FullCapacity.HasValue == false");
+            AssertFalse(snap.MaxChargeCurrent.HasValue, "MaxChargeCurrent.HasValue == false");
+            AssertFalse(snap.MaxDischargeCurrent.HasValue, "MaxDischargeCurrent.HasValue == false");
+            AssertFalse(snap.CVVoltage.HasValue, "CVVoltage.HasValue == false");
+            AssertFalse(snap.CutoffVoltage.HasValue, "CutoffVoltage.HasValue == false");
+            AssertFalse(snap.CycleCount.HasValue, "CycleCount.HasValue == false");
+            AssertFalse(snap.CellCount.HasValue, "CellCount.HasValue == false");
+
+            AssertFalse(snap.StatusChargeEnable.HasValue, "StatusChargeEnable.HasValue == false");
+            AssertFalse(snap.StatusDischargeEnable.HasValue, "StatusDischargeEnable.HasValue == false");
+            AssertFalse(snap.StatusForceCharge.HasValue, "StatusForceCharge.HasValue == false");
+            AssertFalse(snap.StatusFullCharge.HasValue, "StatusFullCharge.HasValue == false");
+            AssertFalse(snap.StatusBalancing.HasValue, "StatusBalancing.HasValue == false");
+            AssertFalse(snap.StatusSleep.HasValue, "StatusSleep.HasValue == false");
+
+            AssertFalse(snap.WarnSingleOverVolt.HasValue, "WarnSingleOverVolt.HasValue == false");
+            AssertFalse(snap.WarnSingleUnderVolt.HasValue, "WarnSingleUnderVolt.HasValue == false");
+            AssertFalse(snap.WarnGlobalOverVolt.HasValue, "WarnGlobalOverVolt.HasValue == false");
+            AssertFalse(snap.WarnGlobalUnderVolt.HasValue, "WarnGlobalUnderVolt.HasValue == false");
+            AssertFalse(snap.WarnOverCurrent.HasValue, "WarnOverCurrent.HasValue == false");
+            AssertFalse(snap.WarnHighTemp.HasValue, "WarnHighTemp.HasValue == false");
+            AssertFalse(snap.WarnLowTemp.HasValue, "WarnLowTemp.HasValue == false");
+            AssertFalse(snap.WarnVoltDiff.HasValue, "WarnVoltDiff.HasValue == false");
+            AssertFalse(snap.WarnLowCapacity.HasValue, "WarnLowCapacity.HasValue == false");
+
+            AssertFalse(snap.ProtOverVolt.HasValue, "ProtOverVolt.HasValue == false");
+            AssertFalse(snap.ProtUnderVolt.HasValue, "ProtUnderVolt.HasValue == false");
+            AssertFalse(snap.ProtOverCurrent.HasValue, "ProtOverCurrent.HasValue == false");
+            AssertFalse(snap.ProtShortCircuit.HasValue, "ProtShortCircuit.HasValue == false");
+            AssertFalse(snap.ProtHighTemp.HasValue, "ProtHighTemp.HasValue == false");
+            AssertFalse(snap.ProtUnderTemp.HasValue, "ProtUnderTemp.HasValue == false");
+            AssertFalse(snap.ProtSystemFault.HasValue, "ProtSystemFault.HasValue == false");
+            AssertFalse(snap.ProtSoftStart.HasValue, "ProtSoftStart.HasValue == false");
+
+            AssertTrue(snap.CellVoltagesMv == null, "CellVoltagesMv == null");
+            AssertTrue(snap.TemperaturesC == null, "TemperaturesC == null");
+            AssertTrue(snap.SerialNumber == null, "SerialNumber == null");
+            AssertTrue(snap.FirmwareVersion == null, "FirmwareVersion == null");
+            AssertTrue(snap.HardwareVersion == null, "HardwareVersion == null");
+            AssertTrue(snap.ManufacturerName == null, "ManufacturerName == null");
+            AssertTrue(snap.BatteryModel == null, "BatteryModel == null");
+            AssertFalse(snap.LastUpdatedUtc.HasValue, "LastUpdatedUtc.HasValue == false");
+            AssertTrue(snap.ProtocolName == null, "ProtocolName == null");
+            AssertFalse(snap.TargetId.HasValue, "TargetId.HasValue == false");
+            AssertEqual(0L, snap.SuccessfulFrames, "SuccessfulFrames == 0");
+            AssertEqual(0L, snap.ExceptionFrames, "ExceptionFrames == 0");
+            AssertEqual(0, snap.RawRegisters.Count, "RawRegisters empty");
+            AssertEqual(0, snap.RawBitmaps.Count, "RawBitmaps empty");
+            AssertEqual(0, snap.ExtraFields.Count, "ExtraFields empty");
+        }
+
+        private static void Suite4_MasterSnapshot_ZeroFakeDefaults_And_PartialFrameIsolation()
+        {
+            // 1. Fresh MasterTelemetrySnapshot must have zero fake defaults
+            MasterTelemetrySnapshot fresh = new MasterTelemetrySnapshot();
+            AssertFreshSnapshotEmpty(fresh);
+
+            // 2. Partial CVTE 12-register frame (0x0020..0x002B): CutoffVoltage/CycleCount/CellCount/MaxDischargeCurrent stay null
+            BmsDataModel slaveModel = new BmsDataModel();
+            slaveModel.Voltage = 49.50;
+            slaveModel.Current = 11.20;
+            slaveModel.SOC = 72.0;
+            slaveModel.CutoffVoltage = 41.50;
+            slaveModel.CycleCount = 123;
+            slaveModel.CellCount = 15;
+            slaveModel.MaxDischargeCurrent = 88.0;
+            slaveModel.StatusFullCharge = true;
+
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            byte[] cvteQuery12 = BuildModbusRead(1, 0x03, 0x0020, 12);
+            byte[] cvteResp12 = InvokeSlaveQuery(cvte, cvteQuery12, slaveModel, 1);
+
+            LegacyHandlerMasterCodec cvteCodec = new LegacyHandlerMasterCodec(cvte);
+            MasterTelemetrySnapshot cvteSnap = new MasterTelemetrySnapshot();
+            MasterDecodeResult cvteDec = cvteCodec.DecodeResponse(
+                new MasterPollRequest { TargetId = 1, FrameBytes = cvteQuery12 },
+                cvteResp12, cvteResp12.Length, cvteSnap);
+            AssertTrue(cvteDec.Success, "CVTE 12-reg decode succeeded");
+            AssertTrue(cvteSnap.HasAnyTelemetry, "CVTE snapshot HasAnyTelemetry");
+            AssertDoubleEqual(49.50, cvteSnap.Voltage.Value, 0.001, "CVTE Voltage");
+            AssertDoubleEqual(11.20, cvteSnap.Current.Value, 0.001, "CVTE Current");
+            AssertDoubleEqual(72.0, cvteSnap.SOC.Value, 0.001, "CVTE SOC");
+            AssertFalse(cvteSnap.CutoffVoltage.HasValue, "CVTE partial frame keeps CutoffVoltage == null");
+            AssertFalse(cvteSnap.CycleCount.HasValue, "CVTE 12-reg keeps CycleCount == null");
+            AssertFalse(cvteSnap.CellCount.HasValue, "CVTE partial frame keeps CellCount == null");
+            AssertFalse(cvteSnap.MaxDischargeCurrent.HasValue, "CVTE partial frame keeps MaxDischargeCurrent == null");
+            AssertFalse(cvteSnap.StatusFullCharge.HasValue, "CVTE partial frame keeps StatusFullCharge == null");
+
+            // 3. Single-frame Voltronic Phase 0 (0x0030 len 6: only Current/Voltage/SOC/FullCapacity)
+            slaveModel.Voltage = 26.4;
+            slaveModel.Current = 7.5;
+            slaveModel.SOC = 65.0;
+            slaveModel.FullCapacity = 90.0;
+            slaveModel.CVVoltage = 28.8;
+            slaveModel.CutoffVoltage = 21.0;
+
+            VoltronicModbusHandler volt = new VoltronicModbusHandler();
+            LegacyHandlerMasterCodec voltCodec = new LegacyHandlerMasterCodec(volt);
+            MasterPollRequest voltReq0 = voltCodec.BuildPollRequest(1, 0, PollProfile.Standard);
+            byte[] voltResp0 = InvokeSlaveQuery(volt, voltReq0.FrameBytes, slaveModel, 1);
+
+            MasterTelemetrySnapshot voltSnap = new MasterTelemetrySnapshot();
+            MasterDecodeResult voltDec = voltCodec.DecodeResponse(voltReq0, voltResp0, voltResp0.Length, voltSnap);
+            AssertTrue(voltDec.Success, "Voltronic Phase 0 decode succeeded");
+            AssertDoubleEqual(26.4, voltSnap.Voltage.Value, 0.001, "Voltronic Voltage");
+            AssertDoubleEqual(7.5, voltSnap.Current.Value, 0.001, "Voltronic Current");
+            AssertDoubleEqual(65.0, voltSnap.SOC.Value, 0.001, "Voltronic SOC");
+            AssertDoubleEqual(90.0, voltSnap.FullCapacity.Value, 0.001, "Voltronic FullCapacity");
+            AssertFalse(voltSnap.CVVoltage.HasValue, "Voltronic Phase 0 keeps CVVoltage == null");
+            AssertFalse(voltSnap.CutoffVoltage.HasValue, "Voltronic Phase 0 keeps CutoffVoltage == null");
+            AssertFalse(voltSnap.Temperature.HasValue, "Voltronic Phase 0 keeps Temperature == null");
+            AssertFalse(voltSnap.SOH.HasValue, "Voltronic Phase 0 keeps SOH == null");
+            AssertFalse(voltSnap.RemainingCapacity.HasValue, "Voltronic Phase 0 keeps RemainingCapacity == null");
+            AssertFalse(voltSnap.MaxChargeCurrent.HasValue, "Voltronic Phase 0 keeps MaxChargeCurrent == null");
+            AssertFalse(voltSnap.MaxDischargeCurrent.HasValue, "Voltronic Phase 0 keeps MaxDischargeCurrent == null");
+            AssertFalse(voltSnap.CycleCount.HasValue, "Voltronic Phase 0 keeps CycleCount == null");
+            AssertFalse(voltSnap.CellCount.HasValue, "Voltronic Phase 0 keeps CellCount == null");
+            AssertFalse(voltSnap.StatusChargeEnable.HasValue, "Voltronic Phase 0 keeps StatusChargeEnable == null");
+            AssertFalse(voltSnap.ProtOverVolt.HasValue, "Voltronic Phase 0 keeps ProtOverVolt == null");
+            AssertFalse(voltSnap.WarnSingleOverVolt.HasValue, "Voltronic Phase 0 keeps WarnSingleOverVolt == null");
+
+            // 4. ProjectToLegacyModel only overwrites collected fields
+            BmsDataModel legacyTarget = new BmsDataModel();
+            legacyTarget.CVVoltage = 57.75;
+            legacyTarget.CutoffVoltage = 43.25;
+            legacyTarget.Temperature = 31.5;
+            legacyTarget.CycleCount = 77;
+            voltSnap.ProjectToLegacyModel(legacyTarget);
+
+            AssertDoubleEqual(26.4, legacyTarget.Voltage, 0.001, "Projected Voltage");
+            AssertDoubleEqual(7.5, legacyTarget.Current, 0.001, "Projected Current");
+            AssertDoubleEqual(65.0, legacyTarget.SOC, 0.001, "Projected SOC");
+            AssertDoubleEqual(90.0, legacyTarget.FullCapacity, 0.001, "Projected FullCapacity");
+            AssertDoubleEqual(57.75, legacyTarget.CVVoltage, 0.001, "Unpolled CVVoltage preserved");
+            AssertDoubleEqual(43.25, legacyTarget.CutoffVoltage, 0.001, "Unpolled CutoffVoltage preserved");
+            AssertDoubleEqual(31.5, legacyTarget.Temperature, 0.001, "Unpolled Temperature preserved");
+            AssertEqual(77, legacyTarget.CycleCount, "Unpolled CycleCount preserved");
+
+            // 5. Slave BmsDataModel must remain completely unpolluted
+            AssertDoubleEqual(26.4, slaveModel.Voltage, 0.001, "Slave Voltage intact");
+            AssertDoubleEqual(28.8, slaveModel.CVVoltage, 0.001, "Slave CVVoltage intact");
+            AssertDoubleEqual(21.0, slaveModel.CutoffVoltage, 0.001, "Slave CutoffVoltage intact");
+            AssertEqual(123, slaveModel.CycleCount, "Slave CycleCount intact");
+            AssertEqual(15, slaveModel.CellCount, "Slave CellCount intact");
+        }
+
+        private static void Suite4_Latency4D_Precision50ms_FragmentedFrame_And_P95Window()
+        {
+            // 1. 4D timing precision with 50ms first-byte delay + 20ms fragmented tail delay
+            bool highResActive = SerialCommManager.BeginHighResTimer();
+            try
+            {
+                CvteModbusHandler cvte = new CvteModbusHandler();
+                BmsDataModel slaveModel = new BmsDataModel();
+                slaveModel.Voltage = 53.45;
+                LegacyHandlerMasterCodec codec = new LegacyHandlerMasterCodec(cvte);
+                MasterPollRequest req = codec.BuildPollRequest(1, 0, PollProfile.Standard);
+                byte[] fullResp = InvokeSlaveQuery(cvte, req.FrameBytes, slaveModel, 1);
+
+                byte[] part1 = new byte[10];
+                byte[] part2 = new byte[fullResp.Length - 10];
+                Array.Copy(fullResp, 0, part1, 0, part1.Length);
+                Array.Copy(fullResp, 10, part2, 0, part2.Length);
+
+                FakeLoopbackTransport transport = new FakeLoopbackTransport();
+                transport.BaudRate = 115200;
+                transport.DataBits = 8;
+                transport.Parity = Parity.None;
+                transport.StopBits = StopBits.One;
+
+                // Direct Read() timeout check
+                byte[] probeBuf = new byte[8];
+                transport.ReadTimeout = 15;
+                bool threwTimeout = false;
+                try { transport.Read(probeBuf, 0, probeBuf.Length); }
+                catch (TimeoutException) { threwTimeout = true; }
+                AssertTrue(threwTimeout, "FakeLoopbackTransport.Read throws TimeoutException when empty");
+
+                transport.EnqueueResponse(
+                    new ScheduledChunk(50, part1),
+                    new ScheduledChunk(20, part2)
+                );
+
+                MasterPollingEngine engine = new MasterPollingEngine();
+                PollTransaction tx = engine.ExecuteTransaction(transport, codec, req);
+
+                AssertEqual(PollTransactionStatus.Completed, tx.Status, "4D timing tx completed");
+                AssertTrue(tx.Timing.HasResponse, "4D timing HasResponse == true");
+                AssertTrue(tx.Timing.TFirstRawMs >= 47.0 && tx.Timing.TFirstRawMs <= 55.0,
+                    string.Format("TFirstRawMs={0:F2}ms expected in [47, 55]", tx.Timing.TFirstRawMs));
+                double expectedTurnaround = 50.0 - tx.Timing.TxWireMs;
+                AssertTrue(Math.Abs(tx.Timing.TTurnaroundEstMs - expectedTurnaround) <= 3.0,
+                    string.Format("TTurnaroundEstMs={0:F2}ms vs expected {1:F2}ms (diff <= 3ms)", tx.Timing.TTurnaroundEstMs, expectedTurnaround));
+                AssertTrue(tx.Timing.TFrameMs >= 17.0 && tx.Timing.TFrameMs <= 25.0,
+                    string.Format("TFrameMs={0:F2}ms expected in [17, 25]", tx.Timing.TFrameMs));
+                AssertTrue(tx.Timing.RttTotalMs >= 67.0 && tx.Timing.RttTotalMs <= 78.0,
+                    string.Format("RttTotalMs={0:F2}ms expected in [67, 78]", tx.Timing.RttTotalMs));
+            }
+            finally
+            {
+                SerialCommManager.EndHighResTimer(highResActive);
+            }
+
+            // 2. TransactionTiming.ComputeTxWireMs for 8N1 / 8E1 / 8O1 (10B @ 9600bps)
+            double w8n1 = TransactionTiming.ComputeTxWireMs(10, 9600, 8, Parity.None, StopBits.One);
+            double w8e1 = TransactionTiming.ComputeTxWireMs(10, 9600, 8, Parity.Even, StopBits.One);
+            double w8o1 = TransactionTiming.ComputeTxWireMs(10, 9600, 8, Parity.Odd, StopBits.One);
+            AssertDoubleEqual(10.4166667, w8n1, 0.001, "10B @ 9600 8N1 TxWireMs");
+            AssertDoubleEqual(11.4583333, w8e1, 0.001, "10B @ 9600 8E1 TxWireMs");
+            AssertDoubleEqual(11.4583333, w8o1, 0.001, "10B @ 9600 8O1 TxWireMs");
+            AssertDoubleEqual(0.0, TransactionTiming.ComputeTxWireMs(0, 9600, 8, Parity.None, StopBits.One), 0.0001, "0B TxWireMs");
+
+            // 3. LatencyStatistics 512-point sliding window & P95 calculation (600 samples)
+            LatencyStatistics stats = new LatencyStatistics();
+            for (int i = 0; i < 88; i++)
+            {
+                stats.Record(new TransactionTiming { RttTotalMs = 999.0, TTurnaroundEstMs = 900.0, HasResponse = true });
+            }
+            for (int i = 1; i <= 512; i++)
+            {
+                stats.Record(new TransactionTiming { RttTotalMs = i, TTurnaroundEstMs = i * 0.5, HasResponse = true });
+            }
+
+            LatencyStatsSnapshot snap = stats.GetSnapshot();
+            AssertEqual(600L, snap.SampleCount, "SampleCount == 600");
+            AssertEqual(512, snap.WindowCount, "WindowCount == 512");
+            AssertDoubleEqual(1.0, snap.MinRttMs, 0.001, "MinRttMs == 1.0");
+            AssertDoubleEqual(999.0, snap.MaxRttMs, 0.001, "MaxRttMs == 999.0");
+            AssertDoubleEqual(512.0, snap.LastRttMs, 0.001, "LastRttMs == 512.0");
+            AssertDoubleEqual(256.5, snap.AvgRttMs, 0.001, "AvgRttMs == 256.5");
+            // Ceiling(0.95 * 512) - 1 = 487 - 1 = 486 -> 487.0
+            AssertDoubleEqual(487.0, snap.P95RttMs, 0.001, "P95RttMs == 487.0");
+            AssertDoubleEqual(243.5, snap.P95TurnaroundEstMs, 0.001, "P95TurnaroundEstMs == 243.5");
+        }
+
+        private static void Suite4_CaptureRingBuffer_20000Bound_And_ZeroSilentDropAnomalies()
+        {
+            // 1. CaptureRingBuffer 20000 bound & SequenceId / SnapshotSince
+            CaptureRingBuffer ring = new CaptureRingBuffer();
+            AssertEqual(20000, ring.Capacity, "Default capacity == 20000");
+            for (int i = 0; i < 20050; i++)
+            {
+                ring.Append(new CaptureRecord { Kind = CaptureRecordKind.TxRequest, Summary = "R" + i });
+            }
+            AssertEqual(20000, ring.Count, "Count == 20000");
+            AssertEqual(20050L, ring.TotalWritten, "TotalWritten == 20050");
+            AssertEqual(50L, ring.DroppedCount, "DroppedCount == 50");
+
+            CaptureRecord[] all = ring.SnapshotAll();
+            AssertEqual(20000, all.Length, "SnapshotAll length == 20000");
+            AssertEqual(51L, all[0].SequenceId, "Oldest SequenceId == 51");
+            AssertEqual(20050L, all[19999].SequenceId, "Newest SequenceId == 20050");
+
+            long latestSeq;
+            CaptureRecord[] since = ring.SnapshotSince(20040L, out latestSeq);
+            AssertEqual(20050L, latestSeq, "SnapshotSince latestSequenceId == 20050");
+            AssertEqual(10, since.Length, "SnapshotSince(20040) returns 10 records");
+            AssertEqual(20041L, since[0].SequenceId, "First since SequenceId == 20041");
+            AssertEqual(20050L, since[9].SequenceId, "Last since SequenceId == 20050");
+
+            // 2. Inject 7 anomalies through MasterPollingEngine + FakeLoopbackTransport
+            MasterPollingEngine engine = new MasterPollingEngine();
+            FakeLoopbackTransport transport = new FakeLoopbackTransport();
+
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            LegacyHandlerMasterCodec cvteCodec = new LegacyHandlerMasterCodec(cvte);
+            BmsDataModel slaveModel = new BmsDataModel();
+            slaveModel.Voltage = 52.50;
+            MasterPollRequest cvteReq = cvteCodec.BuildPollRequest(1, 0, PollProfile.Standard);
+            cvteReq.ResponseTimeoutMs = 70;
+            byte[] validCvteResp = InvokeSlaveQuery(cvte, cvteReq.FrameBytes, slaveModel, 1);
+
+            // (7) Pre-TX unsolicited bus noise + (1) Bad checksum frame
+            byte[] preNoise = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF };
+            transport.EnqueueNoise(preNoise);
+            byte[] badCrcResp = (byte[])validCvteResp.Clone();
+            badCrcResp[badCrcResp.Length - 1] ^= 0xFF;
+            transport.EnqueueResponse(new ScheduledChunk(2, badCrcResp));
+            PollTransaction tx1 = engine.ExecuteTransaction(transport, cvteCodec, cvteReq);
+            AssertEqual(PollTransactionStatus.ChecksumError, tx1.Status, "(1) Bad checksum status");
+
+            // (2) Truncated short packet (< 5B)
+            transport.EnqueueResponse(new ScheduledChunk(2, new byte[] { 0x01, 0x03, 0x18 }));
+            PollTransaction tx2 = engine.ExecuteTransaction(transport, cvteCodec, cvteReq);
+            AssertEqual(PollTransactionStatus.ShortFrame, tx2.Status, "(2) Short frame status");
+
+            // (3) 0-byte timeout
+            PollTransaction tx3 = engine.ExecuteTransaction(transport, cvteCodec, cvteReq);
+            AssertEqual(PollTransactionStatus.Timeout, tx3.Status, "(3) 0-byte timeout status");
+
+            // (4) Modbus 0x83 exception frame
+            byte[] modbusEx = BuildModbusArbitrary(new byte[] { 0x01, 0x83, 0x02 });
+            transport.EnqueueResponse(new ScheduledChunk(2, modbusEx));
+            PollTransaction tx4 = engine.ExecuteTransaction(transport, cvteCodec, cvteReq);
+            AssertEqual(PollTransactionStatus.ExceptionResponse, tx4.Status, "(4) Modbus 0x83 exception status");
+
+            // (5) Pylon RTN=02 exception frame
+            PylontechAsciiHandler pylon = new PylontechAsciiHandler();
+            LegacyHandlerMasterCodec pylonCodec = new LegacyHandlerMasterCodec(pylon);
+            MasterPollRequest pylonReq = pylonCodec.BuildPollRequest(2, 0, PollProfile.Standard);
+            pylonReq.ResponseTimeoutMs = 70;
+            byte[] pylonEx = BuildPylonFrame("200246020000");
+            transport.EnqueueResponse(new ScheduledChunk(2, pylonEx));
+            PollTransaction tx5 = engine.ExecuteTransaction(transport, pylonCodec, pylonReq);
+            AssertEqual(PollTransactionStatus.ExceptionResponse, tx5.Status, "(5) Pylon RTN=02 exception status");
+
+            // Anomalies (1)~(5) and (7) must NOT pollute _masterSnapshot
+            AssertFalse(engine.GetSnapshotCopy().HasAnyTelemetry, "Anomalies 1-5 & 7 must not pollute _masterSnapshot");
+
+            // (6) Leading garbage + valid frame
+            byte[] leadingGarbage = new byte[] { 0xFF, 0x00, 0xAA, 0x55 };
+            byte[] combined = new byte[leadingGarbage.Length + validCvteResp.Length];
+            Array.Copy(leadingGarbage, 0, combined, 0, leadingGarbage.Length);
+            Array.Copy(validCvteResp, 0, combined, leadingGarbage.Length, validCvteResp.Length);
+            transport.EnqueueResponse(new ScheduledChunk(2, combined));
+            PollTransaction tx6 = engine.ExecuteTransaction(transport, cvteCodec, cvteReq);
+            AssertEqual(PollTransactionStatus.Completed, tx6.Status, "(6) Leading noise + valid frame completes");
+
+            // Only the valid frame's telemetry lands in snapshot; leading garbage does not pollute it
+            MasterTelemetrySnapshot snapAfter = engine.GetSnapshotCopy();
+            AssertDoubleEqual(52.50, snapAfter.Voltage.Value, 0.001, "Valid frame voltage decoded cleanly");
+            AssertFalse(snapAfter.CutoffVoltage.HasValue, "Leading noise did not inject fake defaults");
+
+            // Verify all 7 anomalies are captured in CaptureBuffer with IsErrorOrAnomaly == true
+            CaptureRecord[] captured = engine.CaptureBuffer.SnapshotAll();
+            bool sawBadChk = false, sawShort = false, sawTimeout = false, sawModbusEx = false, sawPylonEx = false, sawLeading = false, sawPreNoise = false;
+            for (int i = 0; i < captured.Length; i++)
+            {
+                CaptureRecord r = captured[i];
+                if (r.Kind == CaptureRecordKind.RxBadChecksum) { AssertTrue(r.IsErrorOrAnomaly, "BadChk IsErrorOrAnomaly"); sawBadChk = true; }
+                else if (r.Kind == CaptureRecordKind.RxShortOrTruncated) { AssertTrue(r.IsErrorOrAnomaly, "Short IsErrorOrAnomaly"); sawShort = true; }
+                else if (r.Kind == CaptureRecordKind.RxTimeout) { AssertTrue(r.IsErrorOrAnomaly, "Timeout IsErrorOrAnomaly"); sawTimeout = true; }
+                else if (r.Kind == CaptureRecordKind.RxException && r.TransactionId == tx4.TransactionId) { AssertTrue(r.IsErrorOrAnomaly, "ModbusEx IsErrorOrAnomaly"); sawModbusEx = true; }
+                else if (r.Kind == CaptureRecordKind.RxException && r.TransactionId == tx5.TransactionId) { AssertTrue(r.IsErrorOrAnomaly, "PylonEx IsErrorOrAnomaly"); sawPylonEx = true; }
+                else if (r.Kind == CaptureRecordKind.BusNoise && r.TransactionId == tx6.TransactionId)
+                {
+                    AssertTrue(r.IsErrorOrAnomaly, "LeadingNoise IsErrorOrAnomaly");
+                    AssertBytesEqual(leadingGarbage, r.RawBytes, "LeadingNoise exact bytes");
+                    sawLeading = true;
+                }
+                else if (r.Kind == CaptureRecordKind.BusNoise && r.TransactionId == 0)
+                {
+                    AssertTrue(r.IsErrorOrAnomaly, "PreNoise IsErrorOrAnomaly");
+                    AssertBytesEqual(preNoise, r.RawBytes, "PreNoise exact bytes");
+                    sawPreNoise = true;
+                }
+            }
+            AssertTrue(sawBadChk && sawShort && sawTimeout && sawModbusEx && sawPylonEx && sawLeading && sawPreNoise,
+                "All 7 anomaly types recorded in CaptureBuffer");
+        }
+
+        private static void Suite4_MasterScanner_EchoRejection_JbdSingle_WrongId_AndCancel()
+        {
+            MasterPollingEngine engine = new MasterPollingEngine();
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            LegacyHandlerMasterCodec cvteCodec = new LegacyHandlerMasterCodec(cvte);
+            BmsDataModel slaveModel = new BmsDataModel();
+
+            // 1. Exact echo of TX -> RunScan returns 0 packs
+            FakeLoopbackTransport echoTransport = new FakeLoopbackTransport();
+            echoTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, (byte[])tx.Clone()) };
+            };
+            List<byte> echoFound = engine.RunScan(echoTransport, cvteCodec, null, null, null, 15);
+            AssertEqual(0, echoFound.Count, "Echo rejection returns 0 packs");
+
+            // 2. JBD has single candidate (ID=1) -> normal response returns 1 pack (not 16)
+            JbdBinaryHandler jbd = new JbdBinaryHandler();
+            LegacyHandlerMasterCodec jbdCodec = new LegacyHandlerMasterCodec(jbd);
+            byte[] jbdCandidates = jbdCodec.GetScanAddressCandidates();
+            AssertEqual(1, jbdCandidates.Length, "JBD candidate count == 1");
+            AssertEqual((byte)1, jbdCandidates[0], "JBD candidate[0] == 1");
+
+            FakeLoopbackTransport jbdTransport = new FakeLoopbackTransport();
+            jbdTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (jbd.TryProcessQuery(tx, tx.Length, slaveModel, true, 1, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            List<byte> jbdFound = engine.RunScan(jbdTransport, jbdCodec, null, null, null, 40);
+            AssertEqual(1, jbdFound.Count, "JBD scan returns 1 pack");
+            AssertEqual((byte)1, jbdFound[0], "JBD scan found ID=1");
+
+            // 3. Modbus wrong slave ID response rejected -> 0 packs
+            FakeLoopbackTransport wrongIdTransport = new FakeLoopbackTransport();
+            wrongIdTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] spoofQuery = (byte[])tx.Clone();
+                spoofQuery[0] = 0x55;
+                ushort crc = ModbusCrc.Calculate(spoofQuery, 6);
+                spoofQuery[6] = (byte)(crc >> 8);
+                spoofQuery[7] = (byte)(crc & 0xFF);
+                byte[] resp;
+                string info;
+                if (cvte.TryProcessQuery(spoofQuery, spoofQuery.Length, slaveModel, true, 0x55, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            List<byte> wrongIdFound = engine.RunScan(wrongIdTransport, cvteCodec, null, null, null, 15);
+            AssertEqual(0, wrongIdFound.Count, "Modbus wrong slave ID rejected (0 packs)");
+
+            // 4. Valid IDs (3 and 7) detected accurately
+            FakeLoopbackTransport validTransport = new FakeLoopbackTransport();
+            validTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte id = tx[0];
+                if (id != 3 && id != 7) return null;
+                byte[] resp;
+                string info;
+                if (cvte.TryProcessQuery(tx, tx.Length, slaveModel, false, id, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            List<byte> validFound = engine.RunScan(validTransport, cvteCodec, null, null, null, 15);
+            AssertEqual(2, validFound.Count, "Valid IDs count == 2");
+            AssertEqual((byte)3, validFound[0], "Found ID 3");
+            AssertEqual((byte)7, validFound[1], "Found ID 7");
+
+            // 5. Mid-scan cancellation stops immediately when shouldContinue returns false
+            FakeLoopbackTransport cancelTransport = new FakeLoopbackTransport();
+            int probeCalls = 0;
+            cancelTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                probeCalls++;
+                return null;
+            };
+            List<byte> cancelFound = engine.RunScan(cancelTransport, cvteCodec, delegate() { return probeCalls < 2; }, null, null, 15);
+            AssertEqual(0, cancelFound.Count, "Cancelled scan found 0 packs");
+            AssertTrue(probeCalls <= 2, "Cancelled scan stopped immediately (probeCalls=" + probeCalls + ")");
+        }
+
+        private static void AssertProtocolLoopbackEndToEnd(IBmsProtocolHandler handler, byte targetId, BmsDataModel slaveModel, double expectedVoltage, double voltTol)
+        {
+            MasterPollingEngine engine = new MasterPollingEngine();
+            LegacyHandlerMasterCodec codec = new LegacyHandlerMasterCodec(handler);
+            FakeLoopbackTransport transport = new FakeLoopbackTransport();
+            transport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (handler.TryProcessQuery(tx, tx.Length, slaveModel, false, targetId, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(2, resp) };
+                }
+                return null;
+            };
+
+            int phases = codec.GetPhaseCount(PollProfile.Full);
+            for (int p = 0; p < phases; p++)
+            {
+                MasterPollRequest req = codec.BuildPollRequest(targetId, p, PollProfile.Full);
+                PollTransaction tx = engine.ExecuteTransaction(transport, codec, req);
+                AssertEqual(PollTransactionStatus.Completed, tx.Status, handler.ProtocolName + " phase " + p + " Completed");
+                AssertTrue(tx.Timing.HasResponse, handler.ProtocolName + " phase " + p + " HasResponse");
+            }
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertTrue(snap.HasAnyTelemetry, handler.ProtocolName + " HasAnyTelemetry");
+            AssertTrue(snap.Voltage.HasValue, handler.ProtocolName + " Voltage.HasValue");
+            AssertDoubleEqual(expectedVoltage, snap.Voltage.Value, voltTol, handler.ProtocolName + " Voltage matches slave");
+        }
+
+        private static void Suite4_MasterPollingEngine_EndToEnd_SixProtocols_Loopback()
+        {
+            // 1. CVTE
+            BmsDataModel cvteSlave = new BmsDataModel { Voltage = 52.34, Current = 12.50, SOC = 83.0 };
+            AssertProtocolLoopbackEndToEnd(new CvteModbusHandler(), 1, cvteSlave, 52.34, 0.01);
+
+            // 2. Growatt
+            BmsDataModel growattSlave = new BmsDataModel { Voltage = 51.23, Current = -8.40, SOC = 67.0 };
+            AssertProtocolLoopbackEndToEnd(new GrowattModbusHandler(), 2, growattSlave, 51.23, 0.01);
+
+            // 3. Voltronic (0.1V resolution, 3 phases)
+            BmsDataModel voltronicSlave = new BmsDataModel { Voltage = 54.6, Current = 15.2, SOC = 91.0, CVVoltage = 56.4, CutoffVoltage = 43.0 };
+            AssertProtocolLoopbackEndToEnd(new VoltronicModbusHandler(), 1, voltronicSlave, 54.6, 0.05);
+
+            // 4. Pylontech (ADR=0x02, 6 phases)
+            BmsDataModel pylonSlave = new BmsDataModel { Voltage = 53.12, Current = 10.50, SOC = 88.0, RemainingCapacity = 88.0, FullCapacity = 100.0 };
+            AssertProtocolLoopbackEndToEnd(new PylontechAsciiHandler(), 2, pylonSlave, 53.12, 0.01);
+
+            // 5. Shengyang
+            BmsDataModel sySlave = new BmsDataModel { Voltage = 52.80, Current = 14.30, SOC = 76.0 };
+            AssertProtocolLoopbackEndToEnd(new LibModbusHandler(), 1, sySlave, 52.80, 0.01);
+
+            // 6. JBD (2 phases)
+            BmsDataModel jbdSlave = new BmsDataModel { Voltage = 51.85, Current = -5.60, SOC = 64.0, CellCount = 16 };
+            AssertProtocolLoopbackEndToEnd(new JbdBinaryHandler(), 1, jbdSlave, 51.85, 0.01);
         }
     }
 }
