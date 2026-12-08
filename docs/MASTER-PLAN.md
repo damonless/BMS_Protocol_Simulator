@@ -26,9 +26,10 @@ artifact: single-file BMS_Protocol_Simulator.exe (< 500 KB)
 | **C6a** | P2 | 主机上下文解码重构（CVTE / Growatt / Voltronic / Shengyang 全字段） | `D-H07, H09..H11` | Done | ~500L | Suite 1+3 通过 | `2183247` |
 | **C6b** | P2 | 主机上下文解码重构（Pylontech V3.6 / JBD 全字段）+ 智能从机扫描器 | `D-H04..H06, H08` | Done | ~500L | Suite 1+3 通过 | `97dac40` |
 | **C7** | P2 | 拆出并重构 `ProtocolDissector`（消除协议劫持、注入上下文、全展开 Pylon/位域） | `D-H12` | Done | ~900L (2文件) | Suite 5 通过 | `fd707cb` |
-| **C8** | P2 | 50ms 合并 UI 刷新 + 右侧 3-Tab 全量看板 + MD/CSV/JSON 固件对照报告导出 | `D-H03(UI), D-H13` | Done | ~950L (2文件) | **Gate 3 主机升级完备** | *本次提交* |
-| **C9** | P3 | *（可选）* 自定义 HEX / 寄存器块主动探测台 (`CustomProbeControl.cs`) | `D-H14` | Optional | ~450L | Suite 4+5 通过 | — |
-| **C10** | P4 | 全量 5 套件回归、同步 `BMS测试工具使用说明书.md`、台架实机验收与发版 | `D-C11` | Pending | 文档 | **Gate 4 发版签字** | — |
+| **C8** | P2 | 50ms 合并 UI 刷新 + 右侧 3-Tab 全量看板 + MD/CSV/JSON 固件对照报告导出 | `D-H03(UI), D-H13` | Done | ~950L (2文件) | **Gate 3 主机升级完备** | `1615a58` |
+| **UX** | P2+ | Pre-C10 用户体验全量打磨 `UX-01..UX-20`（布局/快捷键/防误触/可读性） | — | Done | ~450L | 体验验收通过 | `94330df` |
+| **C9** | P3 | *（可选）* 自定义 HEX / 寄存器块主动探测台 (`CustomProbeControl.cs`) | `D-H14` | Skipped (用户确认跳过) | ~450L | Suite 4+5 通过 | — |
+| **C10** | P4 | 全量 5 套件回归、同步 `BMS测试工具使用说明书.md`、台架实机验收与发版 | `D-C11` | Done | 文档 | **Gate 4 发版签字** | *本次提交* |
 
 ---
 

@@ -729,6 +729,10 @@ namespace BMS_Protocol_Simulator
         private StatusStrip statusStrip;
         private ToolStripStatusLabel lblStatusText, lblProtocolBadge;
         private DateTime _statusHoldUntilUtc = DateTime.MinValue;
+        private static readonly Color BmsLostBackColor = Color.FromArgb(254, 240, 138);
+        private static readonly Color BmsLostForeColor = Color.FromArgb(146, 64, 14);
+        private bool _wasBmsLostBannerActive = false;
+        private DateTime _suppressBmsLostUntilUtc = DateTime.MinValue;
 
         // ── 智能协议自适应识别与扩展设定 ──
         private CheckBox chkAutoAdapt;
@@ -991,7 +995,7 @@ namespace BMS_Protocol_Simulator
                     {
                         _hasMasterTelemetryReceived = false;
                         ClearMasterTelemetryDisplay();
-                        _comm.NotifyContextReset();
+                        ResetCommContextWithBannerGuard();
                     }
                     SavePersistentConfig();
                 }
@@ -1101,7 +1105,7 @@ namespace BMS_Protocol_Simulator
                             {
                                 _hasMasterTelemetryReceived = false;
                                 ClearMasterTelemetryDisplay();
-                                _comm.NotifyContextReset();
+                                ResetCommContextWithBannerGuard();
                             }
                             _isUpdatingUi = true;
                             try
@@ -1146,7 +1150,7 @@ namespace BMS_Protocol_Simulator
                     case 4: _comm.PollIntervalMs = 2000; break;
                     case 5: _comm.PollIntervalMs = 0; break; // 手动单步
                 }
-                _comm.NotifyContextReset();
+                ResetCommContextWithBannerGuard();
                 UpdateActionButtonsState();
             };
             flpTopRow2.Controls.Add(cboPollInterval);
@@ -1154,9 +1158,12 @@ namespace BMS_Protocol_Simulator
             btnPollPause = new Button { Text = "暂停轮询", Width = 72, Height = 25, Margin = new Padding(4, 2, 6, 0), Visible = false };
             btnPollPause.Click += delegate(object s, EventArgs e) {
                 _comm.IsPollingPaused = !_comm.IsPollingPaused;
+                if (!_comm.IsPollingPaused)
+                {
+                    ResetCommContextWithBannerGuard();
+                }
                 ApplyPollPauseUiState();
                 SetStatusMessage(_comm.IsPollingPaused ? "⏸ 主机轮询已暂停" : "▶ 主机轮询已恢复运行", true);
-                if (!_comm.IsPollingPaused) _comm.NotifyContextReset();
             };
             flpTopRow2.Controls.Add(btnPollPause);
 
@@ -1191,7 +1198,7 @@ namespace BMS_Protocol_Simulator
                     _comm.MasterPollProfile = (PollProfile)cboPollProfile.SelectedIndex;
                     if (!_isUpdatingUi)
                     {
-                        _comm.NotifyContextReset();
+                        ResetCommContextWithBannerGuard();
                         SetStatusMessage((_comm.MasterPollProfile == PollProfile.Full)
                             ? "轮询档位已切换为 [全量]（包含身份/全量寄存器/扩展诊断）"
                             : "轮询档位已切换为 [标准]（高频核心遥测与电芯电压）", false);
@@ -3025,6 +3032,73 @@ namespace BMS_Protocol_Simulator
             if (lblStatusText == null) return;
             _statusHoldUntilUtc = hold3s ? DateTime.UtcNow.AddSeconds(3) : DateTime.MinValue;
             lblStatusText.Text = msg ?? "";
+            SyncBmsLostStatusBar();
+        }
+
+        private bool IsMasterBmsLostActive()
+        {
+            return (_comm != null &&
+                    _comm.IsRunning &&
+                    !_comm.IsPollingPaused &&
+                    _comm.CurrentWorkMode == WorkMode.MasterPoller &&
+                    _comm.IsBmsLost &&
+                    DateTime.UtcNow >= _suppressBmsLostUntilUtc);
+        }
+
+        private void ResetCommContextWithBannerGuard()
+        {
+            _suppressBmsLostUntilUtc = DateTime.UtcNow.AddMilliseconds(200);
+            if (_comm != null) _comm.NotifyContextReset();
+            SyncBmsLostStatusBar();
+        }
+
+        private void SyncBmsLostStatusBar()
+        {
+            if (lblStatusText == null) return;
+            bool lost = IsMasterBmsLostActive();
+            if (lost)
+            {
+                if (lblStatusText.BackColor != BmsLostBackColor)
+                {
+                    lblStatusText.BackColor = BmsLostBackColor;
+                }
+                if (lblStatusText.ForeColor != BmsLostForeColor)
+                {
+                    lblStatusText.ForeColor = BmsLostForeColor;
+                }
+                if (DateTime.UtcNow >= _statusHoldUntilUtc)
+                {
+                    string lostMsg = string.Format("⚠️ [主机轮询模式] BMS 失联告警: 目标从机 ID:{0} 超过 3.0s 无应答", _comm.TargetSlaveId);
+                    if (!string.Equals(lblStatusText.Text, lostMsg, StringComparison.Ordinal))
+                    {
+                        lblStatusText.Text = lostMsg;
+                    }
+                }
+                _wasBmsLostBannerActive = true;
+            }
+            else
+            {
+                if (lblStatusText.BackColor != Color.Empty)
+                {
+                    lblStatusText.BackColor = Color.Empty;
+                }
+                if (lblStatusText.ForeColor != SystemColors.ControlText)
+                {
+                    lblStatusText.ForeColor = SystemColors.ControlText;
+                }
+                if (_wasBmsLostBannerActive)
+                {
+                    _wasBmsLostBannerActive = false;
+                    if (lblStatusText.Text != null && lblStatusText.Text.IndexOf("BMS 失联", StringComparison.Ordinal) >= 0)
+                    {
+                        _statusHoldUntilUtc = DateTime.MinValue;
+                        if (_comm != null && _comm.IsRunning && !_comm.IsPollingPaused && _comm.CurrentWorkMode == WorkMode.MasterPoller)
+                        {
+                            lblStatusText.Text = string.Format("✓ [主机轮询模式] 已恢复应答，目标从机 ID:{0}", _comm.TargetSlaveId);
+                        }
+                    }
+                }
+            }
         }
 
         private void DisarmClearLogButton()
@@ -3122,6 +3196,7 @@ namespace BMS_Protocol_Simulator
                     lblPortStatus.ForeColor = Color.Gray;
                 }
             }
+            SyncBmsLostStatusBar();
         }
 
         private void UpdateActionButtonsState()
@@ -3514,7 +3589,7 @@ namespace BMS_Protocol_Simulator
             _comm.SpecificId = (int)numSpecificId.Value;
             if (wasMaster != isMaster)
             {
-                _comm.NotifyContextReset();
+                ResetCommContextWithBannerGuard();
             }
 
             if (isMaster)
@@ -3705,6 +3780,8 @@ namespace BMS_Protocol_Simulator
                     _masterDashboard.UpdateData(snap, stats);
                 }
 
+                SyncBmsLostStatusBar();
+
                 bool telemetryChanged = (snap.SuccessfulFrames != _lastSyncedSuccessFrames) ||
                                         (snap.LastUpdatedUtc != _lastSyncedUpdatedUtc);
                 if (telemetryChanged)
@@ -3713,7 +3790,7 @@ namespace BMS_Protocol_Simulator
                     {
                         _hasMasterTelemetryReceived = true;
                         ProjectMasterSnapshotToLeftControls(snap);
-                        if (snap.SuccessfulFrames > 0 && DateTime.UtcNow >= _statusHoldUntilUtc)
+                        if (!IsMasterBmsLostActive() && snap.SuccessfulFrames > 0 && DateTime.UtcNow >= _statusHoldUntilUtc)
                         {
                             lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (成功帧: {1} | {2:HH:mm:ss})",
                                 _comm.TargetSlaveId, snap.SuccessfulFrames, DateTime.Now);
@@ -4228,7 +4305,7 @@ namespace BMS_Protocol_Simulator
                     _hasMasterTelemetryReceived = false;
                     ClearMasterTelemetryDisplay();
                 }
-                _comm.NotifyContextReset();
+                ResetCommContextWithBannerGuard();
             }
 
             UpdateProtocolControlStates();
@@ -4805,7 +4882,19 @@ namespace BMS_Protocol_Simulator
             SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
-                lblStatusText.Text = msg;
+                if (IsMasterBmsLostActive())
+                {
+                    _statusHoldUntilUtc = DateTime.MinValue;
+                    SyncBmsLostStatusBar();
+                    return;
+                }
+                if (!string.IsNullOrEmpty(msg) && msg.IndexOf("BMS 失联", StringComparison.Ordinal) >= 0)
+                {
+                    SyncBmsLostStatusBar();
+                    return;
+                }
+                lblStatusText.Text = msg ?? "";
+                SyncBmsLostStatusBar();
             });
         }
 
