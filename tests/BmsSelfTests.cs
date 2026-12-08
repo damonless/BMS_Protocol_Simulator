@@ -25,6 +25,9 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite1_CvteSlave_PdfCompliance_And_H5", Suite1_CvteSlave_PdfCompliance_And_H5);
             RunTest("Suite1_GrowattSlave_PdfCompliance_And_H8", Suite1_GrowattSlave_PdfCompliance_And_H8);
             RunTest("Suite1_VoltronicSlave_PdfCompliance_And_H7", Suite1_VoltronicSlave_PdfCompliance_And_H7);
+            RunTest("Suite1_PylontechSlave_V36Compliance_H1ToH4", Suite1_PylontechSlave_V36Compliance_H1ToH4);
+            RunTest("Suite1_ShengyangSlave_PdfCompliance", Suite1_ShengyangSlave_PdfCompliance);
+            RunTest("Suite1_JbdSlave_0xFB_And_V12Compliance", Suite1_JbdSlave_0xFB_And_V12Compliance);
 
             // Suite 2: Framer Baseline Seams & C2 Adversarial Tests
             RunTest("Suite2_TryExtractSlaveFrame_CleanFrames", Suite2_TryExtractSlaveFrame_CleanFrames);
@@ -32,6 +35,7 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite2_TryExtractMasterResponseFrame_CleanFrames", Suite2_TryExtractMasterResponseFrame_CleanFrames);
             RunTest("Suite2_TryExtractSlaveFrame_Embedded7E_FragmentedBinary", Suite2_TryExtractSlaveFrame_Embedded7E_FragmentedBinary);
             RunTest("Suite2_TryExtractSlaveFrame_Jbd250ms_AndCallbackFragmentation", Suite2_TryExtractSlaveFrame_Jbd250ms_AndCallbackFragmentation);
+            RunTest("Suite2_JbdCallbackWithEmbeddedDD_AndBackToBack", Suite2_JbdCallbackWithEmbeddedDD_AndBackToBack);
             RunTest("Suite2_TryExtractSlaveFrame_Modbus06And10_StickyFrames", Suite2_TryExtractSlaveFrame_Modbus06And10_StickyFrames);
             RunTest("Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision", Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision);
             RunTest("Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig", Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig);
@@ -1050,6 +1054,686 @@ namespace BMS_Protocol_Simulator
             AssertFalse(canChg, "ProtOV disables chg");
             AssertDoubleEqual(0.0, effChg, 0.001, "Effective Chg 0A under ProtOV");
             AssertDoubleEqual(80.0, effDis, 0.001, "Effective Dis 80A under ProtOV");
+        }
+
+        private static string GetPylonField(byte[] frame, out string rtn, out string lenField, out string info)
+        {
+            AssertTrue(frame != null && PylonChecksum.Verify(frame), "Pylon response checksum valid");
+            string ascii = Encoding.ASCII.GetString(frame);
+            AssertTrue(ascii.Length >= 18, "Pylon response min len >= 18");
+            rtn = ascii.Substring(7, 2);
+            lenField = ascii.Substring(9, 4);
+            info = ascii.Substring(13, ascii.Length - 18);
+            return ascii;
+        }
+
+        private static byte[] InvokeSlaveQueryWithFlags(IBmsProtocolHandler handler, byte[] query, BmsDataModel model, bool replyAllIds, int specificId)
+        {
+            byte[] tx;
+            string info;
+            bool ok = handler.TryProcessQuery(query, query.Length, model, replyAllIds, specificId, out tx, out info);
+            AssertTrue(ok, "TryProcessQuery returned true for " + handler.ProtocolName);
+            return tx;
+        }
+
+        private static void AssertSlaveRejectedWithFlags(IBmsProtocolHandler handler, byte[] query, BmsDataModel model, bool replyAllIds, int specificId, string msg)
+        {
+            byte[] tx;
+            string info;
+            bool ok = handler.TryProcessQuery(query, query.Length, model, replyAllIds, specificId, out tx, out info);
+            AssertFalse(ok, "Expected rejection: " + msg);
+            AssertTrue(tx == null, "Expected null tx on rejection: " + msg);
+        }
+
+        private static byte[] BuildModbusArbitrary(byte[] bodyWithoutCrc)
+        {
+            byte[] f = new byte[bodyWithoutCrc.Length + 2];
+            Array.Copy(bodyWithoutCrc, 0, f, 0, bodyWithoutCrc.Length);
+            ushort crc = ModbusCrc.Calculate(bodyWithoutCrc, bodyWithoutCrc.Length);
+            f[bodyWithoutCrc.Length] = (byte)(crc >> 8);
+            f[bodyWithoutCrc.Length + 1] = (byte)(crc & 0xFF);
+            return f;
+        }
+
+        private static void AssertModbusException(byte[] resp, byte expectedAddr, byte expectedErrFc, byte expectedCode, string msg)
+        {
+            AssertTrue(resp != null && resp.Length == 5, msg + " (len=5)");
+            AssertTrue(ModbusCrc.Check(resp, resp.Length), msg + " (CRC)");
+            AssertEqual(expectedAddr, resp[0], msg + " (addr)");
+            AssertEqual(expectedErrFc, resp[1], msg + " (errFc)");
+            AssertEqual(expectedCode, resp[2], msg + " (errCode)");
+        }
+
+        private static void Suite1_PylontechSlave_V36Compliance_H1ToH4()
+        {
+            PylontechAsciiHandler pylon = new PylontechAsciiHandler();
+            BmsDataModel model = new BmsDataModel();
+            string rtn, lenField, info;
+
+            // 1. D-S14: 63H vs 92H
+            model.MaxChargeCurrent = 25.0;
+            model.MaxDischargeCurrent = 53.0;
+            model.StatusForceCharge = true;
+            model.StatusFullCharge = true;
+
+            byte[] r63 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246630000"), model, 2);
+            GetPylonField(r63, out rtn, out lenField, out info);
+            AssertEqual("00", rtn, "63H RTN=00");
+            AssertEqual("D012", lenField, "63H LENGTH=D012");
+            AssertEqual(18, info.Length, "63H INFO 18 hex chars");
+            AssertEqual("0212", info.Substring(12, 4), "63H unsigned MaxDisI=0x0212");
+            AssertEqual("F0", info.Substring(16, 2), "63H Status=0xF0 (Bit5|Bit4)");
+
+            byte[] r92 = InvokeSlaveQuery(pylon, BuildPylonFrame("20024692E00202"), model, 2);
+            GetPylonField(r92, out rtn, out lenField, out info);
+            AssertEqual("00", rtn, "92H RTN=00");
+            AssertEqual("B014", lenField, "92H LENGTH=B014");
+            AssertEqual(20, info.Length, "92H INFO 20 hex chars");
+            AssertEqual("02", info.Substring(0, 2), "92H CmdVal=02");
+            AssertEqual("FDEE", info.Substring(14, 4), "92H signed MaxDisI=0xFDEE (-530)");
+            AssertEqual("E8", info.Substring(18, 2), "92H Status=0xE8 (Bit5=1, Bit4=0, Bit3=1)");
+
+            // 2. D-S14: 42H (<=65.535Ah and >65.535Ah, no trailing SOC byte)
+            model.CellCount = 16;
+            model.RemainingCapacity = 30.5;
+            model.FullCapacity = 50.0;
+            byte[] r42Std = InvokeSlaveQuery(pylon, BuildPylonFrame("20024642E00202"), model, 2);
+            GetPylonField(r42Std, out rtn, out lenField, out info);
+            AssertEqual("00", rtn, "42H std RTN=00");
+            int mStd = Convert.ToInt32(info.Substring(4, 2), 16);
+            AssertEqual(16, mStd, "42H std M=16");
+            int expectedLenStd = 2 + 2 + 2 + mStd * 4 + 2 + 16 + 4 + 4 + 4 + 2 + 4 + 4;
+            AssertEqual(expectedLenStd, info.Length, "42H std INFO length without trailing SOC");
+            AssertEqual("00", info.Substring(0, 2), "42H std INFOFLAG=00");
+            AssertEqual("02", info.Substring(2, 2), "42H std CmdVal=02");
+            int capBaseStd = 2 + 2 + 2 + mStd * 4 + 2 + 16 + 4 + 4;
+            AssertEqual("7724", info.Substring(capBaseStd, 4), "42H std RemCap1=0x7724 (30500)");
+            AssertEqual("02", info.Substring(capBaseStd + 4, 2), "42H std UserDef=02");
+            AssertEqual("C350", info.Substring(capBaseStd + 6, 4), "42H std TotCap1=0xC350 (50000)");
+
+            model.RemainingCapacity = 51.8;
+            model.FullCapacity = 74.0;
+            byte[] r42Ext = InvokeSlaveQuery(pylon, BuildPylonFrame("20024642E00202"), model, 2);
+            GetPylonField(r42Ext, out rtn, out lenField, out info);
+            int expectedLenExt = 2 + 2 + 2 + mStd * 4 + 2 + 16 + 4 + 4 + 4 + 2 + 4 + 4 + 6 + 6;
+            AssertEqual(expectedLenExt, info.Length, "42H ext INFO length without trailing SOC");
+            AssertEqual("FFFF", info.Substring(capBaseStd, 4), "42H ext RemCap1=FFFF");
+            AssertEqual("04", info.Substring(capBaseStd + 4, 2), "42H ext UserDef=04");
+            AssertEqual("FFFF", info.Substring(capBaseStd + 6, 4), "42H ext TotCap1=FFFF");
+            AssertEqual("00CA58", info.Substring(capBaseStd + 14, 6), "42H ext RemCap2=00CA58");
+            AssertEqual("012110", info.Substring(capBaseStd + 20, 6), "42H ext TotCap2=012110");
+
+            // 3. D-S14: 44H
+            model = new BmsDataModel();
+            model.WarnOverCurrent = true;
+            model.Current = 15.0;
+            byte[] r44Pos = InvokeSlaveQuery(pylon, BuildPylonFrame("20024644E00202"), model, 2);
+            GetPylonField(r44Pos, out rtn, out lenField, out info);
+            int m44 = Convert.ToInt32(info.Substring(4, 2), 16);
+            int tail44 = 2 + 2 + 2 + m44 * 2 + 2 + 8;
+            AssertEqual(tail44 + 6 + 10, info.Length, "44H INFO length (DATAFLAG..Status5)");
+            AssertEqual("00", info.Substring(0, 2), "44H DATAFLAG=00");
+            AssertEqual("02", info.Substring(tail44, 2), "44H ChgCurr=02 on positive current");
+            AssertEqual("00", info.Substring(tail44 + 4, 2), "44H DisCurr=00 on positive current");
+            byte st3Pos = Convert.ToByte(info.Substring(tail44 + 10, 2), 16);
+            AssertTrue((st3Pos & 0x80) != 0 && (st3Pos & 0x08) != 0, "44H Status3 Chg(0x80)|Full(0x08)");
+
+            model.Current = -15.0;
+            byte[] r44Neg = InvokeSlaveQuery(pylon, BuildPylonFrame("20024644E00202"), model, 2);
+            GetPylonField(r44Neg, out rtn, out lenField, out info);
+            AssertEqual("00", info.Substring(tail44, 2), "44H ChgCurr=00 on negative current");
+            AssertEqual("02", info.Substring(tail44 + 4, 2), "44H DisCurr=02 on negative current");
+            byte st2Norm = Convert.ToByte(info.Substring(tail44 + 8, 2), 16);
+            byte st3Neg = Convert.ToByte(info.Substring(tail44 + 10, 2), 16);
+            AssertTrue((st2Norm & 0x06) == 0x06, "44H Status2 Bit1|Bit2 set when normal");
+            AssertTrue((st3Neg & 0x40) != 0, "44H Status3 Dis(0x40) when Current<-0.1");
+            model.WarnOverCurrent = false;
+
+            model.ProtOverVolt = true;
+            byte[] r44Ov = InvokeSlaveQuery(pylon, BuildPylonFrame("20024644E00202"), model, 2);
+            GetPylonField(r44Ov, out rtn, out lenField, out info);
+            byte st1Ov = Convert.ToByte(info.Substring(tail44 + 6, 2), 16);
+            byte st2Ov = Convert.ToByte(info.Substring(tail44 + 8, 2), 16);
+            AssertTrue((st1Ov & 0x01) != 0, "44H Status1 ProtOverVolt Bit0");
+            AssertTrue((st2Ov & 0x02) == 0 && (st2Ov & 0x04) != 0, "44H Status2 CanCharge=0, CanDischarge=1");
+            model.ProtOverVolt = false;
+
+            model.ProtUnderVolt = true;
+            byte[] r44Uv = InvokeSlaveQuery(pylon, BuildPylonFrame("20024644E00202"), model, 2);
+            GetPylonField(r44Uv, out rtn, out lenField, out info);
+            byte st1Uv = Convert.ToByte(info.Substring(tail44 + 6, 2), 16);
+            byte st2Uv = Convert.ToByte(info.Substring(tail44 + 8, 2), 16);
+            AssertTrue((st1Uv & 0x82) == 0x82, "44H Status1 ProtUnderVolt Bit7|Bit1");
+            AssertTrue((st2Uv & 0x02) != 0 && (st2Uv & 0x04) == 0, "44H Status2 CanCharge=1, CanDischarge=0");
+            model.ProtUnderVolt = false;
+
+            model.ProtOverCurrent = true;
+            byte[] r44Oc = InvokeSlaveQuery(pylon, BuildPylonFrame("20024644E00202"), model, 2);
+            GetPylonField(r44Oc, out rtn, out lenField, out info);
+            byte st1Oc = Convert.ToByte(info.Substring(tail44 + 6, 2), 16);
+            byte st2Oc = Convert.ToByte(info.Substring(tail44 + 8, 2), 16);
+            AssertTrue((st1Oc & 0x10) != 0, "44H Status1 ProtOverCurrent Dis(0x10)");
+            AssertTrue((st2Oc & 0x06) == 0, "44H Status2 CanCharge=0, CanDischarge=0");
+            model.ProtOverCurrent = false;
+            model.Current = 0.0;
+
+            // 4. D-S14: 47H
+            model.MaxChargeCurrent = 25.0;
+            model.MaxDischargeCurrent = 53.0;
+            model.CutoffVoltage = 42.0;
+            byte[] r47 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246470000"), model, 2);
+            GetPylonField(r47, out rtn, out lenField, out info);
+            AssertEqual("B032", lenField, "47H LENGTH=B032");
+            AssertEqual(50, info.Length, "47H INFO 50 hex chars");
+            AssertEqual("00", info.Substring(0, 2), "47H INFOFLAG=00");
+            AssertEqual("00FA", info.Substring(22, 4), "47H item 6 sMaxChg100Ma=0x00FA (250)");
+            AssertEqual("A410", info.Substring(34, 4), "47H item 9 batUvProtMv=0xA410 (42000)");
+            AssertEqual("FDEE", info.Substring(46, 4), "47H item 12 sMaxDis100Ma=0xFDEE (-530)");
+
+            // 5. D-S15: VER / LCHKSUM / LENID / RTN / 4FH / 64H / 95H / unknown CID2
+            byte[] rVerErr = InvokeSlaveQuery(pylon, BuildPylonFrame("100246610000"), model, 2);
+            GetPylonField(rVerErr, out rtn, out lenField, out info);
+            AssertEqual("01", rtn, "VER=10 -> RTN=01");
+            AssertEqual("0000", lenField, "VER=10 -> LENGTH=0000");
+
+            byte[] r4F = InvokeSlaveQuery(pylon, BuildPylonFrame("0002464F0000"), model, 2);
+            string ascii4F = GetPylonField(r4F, out rtn, out lenField, out info);
+            AssertEqual("20", ascii4F.Substring(1, 2), "4FH VER=00 responds VER=20");
+            AssertEqual("00", rtn, "4FH -> RTN=00");
+            AssertEqual("0000", lenField, "4FH -> LENGTH=0000");
+
+            byte[] rLchkErr = InvokeSlaveQuery(pylon, BuildPylonFrame("200246611000"), model, 2);
+            GetPylonField(rLchkErr, out rtn, out lenField, out info);
+            AssertEqual("03", rtn, "Bad LCHKSUM -> RTN=03");
+            AssertEqual("0000", lenField, "Bad LCHKSUM -> LENGTH=0000");
+
+            byte[] rLenMismatch = InvokeSlaveQuery(pylon, BuildPylonFrame("20024661E002"), model, 2);
+            GetPylonField(rLenMismatch, out rtn, out lenField, out info);
+            AssertEqual("05", rtn, "LENID mismatch -> RTN=05");
+            AssertEqual("0000", lenField, "LENID mismatch -> LENGTH=0000");
+
+            byte[] rOddLen = InvokeSlaveQuery(pylon, BuildPylonFrame("20024661F001A"), model, 2);
+            GetPylonField(rOddLen, out rtn, out lenField, out info);
+            AssertEqual("05", rtn, "Odd LENID -> RTN=05");
+            AssertEqual("0000", lenField, "Odd LENID -> LENGTH=0000");
+
+            byte[] rNonHexInfo = InvokeSlaveQuery(pylon, BuildPylonFrame("20024661E002ZZ"), model, 2);
+            GetPylonField(rNonHexInfo, out rtn, out lenField, out info);
+            AssertEqual("05", rtn, "Non-hex INFO -> RTN=05");
+            AssertEqual("0000", lenField, "Non-hex INFO -> LENGTH=0000");
+
+            byte[] r64 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246640000"), model, 2);
+            GetPylonField(r64, out rtn, out lenField, out info);
+            AssertEqual("00", rtn, "64H -> RTN=00");
+            AssertEqual("0000", lenField, "64H -> LENGTH=0000");
+
+            byte[] r95 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246950000"), model, 2);
+            GetPylonField(r95, out rtn, out lenField, out info);
+            AssertEqual("00", rtn, "95H -> RTN=00");
+            AssertEqual("0000", lenField, "95H -> LENGTH=0000");
+
+            byte[] rUnk = InvokeSlaveQuery(pylon, BuildPylonFrame("200246990000"), model, 2);
+            GetPylonField(rUnk, out rtn, out lenField, out info);
+            AssertEqual("04", rtn, "Unknown CID2 99H -> RTN=04");
+            AssertEqual("0000", lenField, "Unknown CID2 99H -> LENGTH=0000");
+
+            // 6. D-S16, H1, H2: 61H 0.01A & 62H warn1/warn2
+            model.Current = 25.0;
+            byte[] r61Pos = InvokeSlaveQuery(pylon, BuildPylonFrame("200246610000"), model, 2);
+            GetPylonField(r61Pos, out rtn, out lenField, out info);
+            AssertEqual("09C4", info.Substring(4, 4), "H1: 61H +25.0A -> 0x09C4");
+
+            model.Current = -25.0;
+            byte[] r61Neg = InvokeSlaveQuery(pylon, BuildPylonFrame("200246610000"), model, 2);
+            GetPylonField(r61Neg, out rtn, out lenField, out info);
+            AssertEqual("F63C", info.Substring(4, 4), "H1: 61H -25.0A -> 0xF63C");
+            model.Current = 0.0;
+
+            model.WarnVoltDiff = true;
+            byte[] r62Diff = InvokeSlaveQuery(pylon, BuildPylonFrame("200246620000"), model, 2);
+            GetPylonField(r62Diff, out rtn, out lenField, out info);
+            AssertEqual("01", info.Substring(0, 2), "D-S16: WarnVoltDiff -> warn1=0x01");
+            AssertEqual("00", info.Substring(2, 2), "D-S16: WarnVoltDiff -> warn2=0x00 (no Bit7)");
+            model.WarnVoltDiff = false;
+
+            model.WarnSingleOverVolt = true;
+            byte[] r62Ov = InvokeSlaveQuery(pylon, BuildPylonFrame("200246620000"), model, 2);
+            GetPylonField(r62Ov, out rtn, out lenField, out info);
+            byte warn1Ov = Convert.ToByte(info.Substring(0, 2), 16);
+            AssertEqual((byte)(0x80 | 0x20), warn1Ov, "H2: WarnSingleOverVolt sets 0x80|0x20");
+            model.WarnSingleOverVolt = false;
+
+            // 7. D-S17, H4: ADR / 60H / 51H / 61H / 93H / 96H
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200046610000"), model, true, 1, "ADR=0x00 rejected even with replyAllIds=true");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("20FF46610000"), model, true, 1, "ADR=0xFF rejected even with replyAllIds=true");
+
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, true, 1);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201246610000"), model, true, 1);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("207246610000"), model, true, 1);
+
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 1);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 1);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 1);
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 1, "specificId=1 rejects 0x03");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 1, "specificId=1 rejects 0x13");
+
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 2);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 2);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 2);
+
+            byte[] r60 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246600000"), model, 2);
+            GetPylonField(r60, out rtn, out lenField, out info);
+            AssertEqual("466F7263655F4C000000", info.Substring(0, 20), "60H BatName 10B NUL padded");
+            AssertTrue(info.Substring(20, 40).EndsWith("000000000000000000000000000000"), "60H MfgName 20B NUL padded");
+
+            byte[] r51 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246510000"), model, 2);
+            GetPylonField(r51, out rtn, out lenField, out info);
+            AssertEqual("C040", lenField, "51H LENGTH=C040");
+            AssertEqual(64, info.Length, "51H INFO 64 hex chars");
+            AssertEqual("466F7263655F4C000000", info.Substring(0, 20), "51H BatName 10B NUL padded");
+            AssertEqual("0100", info.Substring(20, 4), "51H SwVer=0100");
+            AssertEqual("50796C6F6E000000000000000000000000000000", info.Substring(24, 40), "51H MfgName 20B NUL padded");
+
+            byte[] r61Adr02 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246610000"), model, 2);
+            GetPylonField(r61Adr02, out rtn, out lenField, out info);
+            int[] modOffsets = new int[] { 26, 34, 46, 54, 66, 74, 86, 94 };
+            for (int i = 0; i < modOffsets.Length; i++)
+            {
+                string tag = info.Substring(modOffsets[i], 4);
+                AssertEqual("0002", tag, "61H ADR=0x02 module tag #" + i);
+            }
+
+            byte[] r61Adr12 = InvokeSlaveQuery(pylon, BuildPylonFrame("201246610000"), model, 2);
+            GetPylonField(r61Adr12, out rtn, out lenField, out info);
+            for (int i = 0; i < modOffsets.Length; i++)
+            {
+                string tag = info.Substring(modOffsets[i], 4);
+                AssertEqual("0102", tag, "61H ADR=0x12 module tag #" + i);
+            }
+
+            byte[] r93 = InvokeSlaveQuery(pylon, BuildPylonFrame("20024693E00202"), model, 2);
+            GetPylonField(r93, out rtn, out lenField, out info);
+            AssertEqual(34, info.Length, "93H INFO 34 hex chars");
+            AssertEqual("02", info.Substring(0, 2), "93H CmdVal=02");
+
+            byte[] r96 = InvokeSlaveQuery(pylon, BuildPylonFrame("20024696E00202"), model, 2);
+            GetPylonField(r96, out rtn, out lenField, out info);
+            AssertEqual("400C", lenField, "96H LENGTH=400C");
+            AssertEqual(12, info.Length, "96H INFO 12 hex chars");
+            AssertEqual("02", info.Substring(0, 2), "96H CmdVal=02");
+        }
+
+        private static void Suite1_ShengyangSlave_PdfCompliance()
+        {
+            LibModbusHandler sy = new LibModbusHandler();
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. D-S18 exception codes & ID range
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x1000, 0), model, 1),
+                0x01, 0x84, 0x03, "SY 0x04 regCount=0 -> 0x03");
+
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusArbitrary(new byte[] { 0x01, 0x04, 0x10, 0x00 }), model, 1),
+                0x01, 0x84, 0x03, "SY 0x04 6B len -> 0x03");
+
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusArbitrary(new byte[] { 0x01, 0x11, 0x00, 0x00 }), model, 1),
+                0x01, 0x91, 0x03, "SY 0x11 6B len -> 0x03");
+
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x1000, 24), model, 1),
+                0x01, 0x84, 0x02, "SY 0x04 0x1000 len 24 -> 0x02");
+
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x0FFF, 1), model, 1),
+                0x01, 0x84, 0x02, "SY 0x04 0x0FFF len 1 -> 0x02");
+
+            AssertModbusException(InvokeSlaveQuery(sy, BuildModbusRead(1, 0x03, 0x1000, 1), model, 1),
+                0x01, 0x83, 0x01, "SY unknown FC 0x03 -> 0x01");
+
+            AssertSlaveRejected(sy, BuildModbusRead(16, 0x04, 0x1000, 1), model, 1, "SY rejects ID=16");
+
+            // 2. D-S18 saturation clamp at 0xFFFE (65534)
+            model.Voltage = 700.0;
+            model.FullCapacity = 700.0;
+            model.RemainingCapacity = 700.0;
+            model.CycleCount = 70000;
+            model.MaxChargeCurrent = 700.0;
+            model.CVVoltage = 700.0;
+            byte[] rSat = InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x1000, 22), model, 1);
+            AssertEqual(49, rSat.Length, "SY 0x1000 len 22 response len");
+            int[] satRegs = new int[] { 0x1000, 0x1002, 0x100A, 0x100B, 0x100C, 0x1014, 0x1015 };
+            for (int i = 0; i < satRegs.Length; i++)
+            {
+                ushort val = ReadBeU16(rSat, 3 + (satRegs[i] - 0x1000) * 2);
+                AssertEqual((ushort)0xFFFE, val, string.Format("SY 0x{0:X4} clamped to 0xFFFE", satRegs[i]));
+            }
+
+            // 3. D-S18 temperature clamp [-400, 1200]
+            int[] tempRegs = new int[] { 0x1003, 0x1004, 0x1010, 0x1011, 0x1012 };
+            model.Temperature = -60.0;
+            byte[] rTMin = InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x1003, 16), model, 1);
+            for (int i = 0; i < tempRegs.Length; i++)
+            {
+                ushort val = ReadBeU16(rTMin, 3 + (tempRegs[i] - 0x1003) * 2);
+                AssertEqual(unchecked((ushort)(short)-400), val, string.Format("SY 0x{0:X4} -60C clamped to -400", tempRegs[i]));
+            }
+
+            model.Temperature = 150.0;
+            byte[] rTMax = InvokeSlaveQuery(sy, BuildModbusRead(1, 0x04, 0x1003, 16), model, 1);
+            for (int i = 0; i < tempRegs.Length; i++)
+            {
+                ushort val = ReadBeU16(rTMax, 3 + (tempRegs[i] - 0x1003) * 2);
+                AssertEqual((ushort)1200, val, string.Format("SY 0x{0:X4} +150C clamped to 1200", tempRegs[i]));
+            }
+        }
+
+        private static byte[] InvokeJbd(JbdBinaryHandler jbd, byte rw, byte cmd, byte[] payload, BmsDataModel model, byte expectedStatus, string msg)
+        {
+            byte[] req = JbdChecksum.BuildRequest(rw, cmd, payload);
+            byte[] resp = InvokeSlaveQuery(jbd, req, model, 1);
+            int respLen;
+            AssertTrue(JbdChecksum.VerifyResponse(resp, 0, resp.Length, out respLen), msg + " (VerifyResponse)");
+            AssertEqual(expectedStatus, resp[2], msg + " (status)");
+            return resp;
+        }
+
+        private static void Suite1_JbdSlave_0xFB_And_V12Compliance()
+        {
+            JbdBinaryHandler jbd = new JbdBinaryHandler();
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. D-S19: 0x5A 0xFB MOS control
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x00, 0x01 }, model, 0x00, "JBD 0xFB YY=00 XX=01 lock dis");
+            AssertFalse(model.StatusDischargeEnable, "YY=00 XX=01 -> StatusDischargeEnable=false");
+            AssertTrue(model.StatusChargeEnable, "YY=00 XX=01 -> StatusChargeEnable=true");
+
+            // D-S20: 0x03 Prot Bit12 & FET=0x01 when only discharge MOS soft-locked
+            byte[] r03Lock = InvokeJbd(jbd, 0xA5, 0x03, new byte[0], model, 0x00, "JBD 0x03 under dis soft-lock");
+            ushort protLock = ReadBeU16(r03Lock, 4 + 16);
+            byte fetLock = r03Lock[4 + 20];
+            AssertTrue((protLock & 0x1000) != 0, "D-S20: 0x03 Prot Bit12=1 under dis soft-lock");
+            AssertEqual((byte)0x01, fetLock, "D-S20: 0x03 FET=0x01 (charge only)");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x00, 0x00 }, model, 0x00, "JBD 0xFB YY=00 XX=00 unlock dis");
+            AssertTrue(model.StatusDischargeEnable, "YY=00 XX=00 -> StatusDischargeEnable=true");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x01, 0x01 }, model, 0x00, "JBD 0xFB YY=01 XX=01 lock chg");
+            AssertFalse(model.StatusChargeEnable, "YY=01 XX=01 -> StatusChargeEnable=false");
+            AssertTrue(model.StatusDischargeEnable, "YY=01 XX=01 -> StatusDischargeEnable=true");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x01, 0x00 }, model, 0x00, "JBD 0xFB YY=01 XX=00 unlock chg");
+            AssertTrue(model.StatusChargeEnable, "YY=01 XX=00 -> StatusChargeEnable=true");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x03, 0x01 }, model, 0x00, "JBD 0xFB YY=03 XX=01 pre-dis off");
+            AssertTrue(model.StatusChargeEnable && model.StatusDischargeEnable, "YY=03 XX=01 preserves chg/dis");
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x03, 0x00 }, model, 0x00, "JBD 0xFB YY=03 XX=00 pre-dis on");
+            AssertTrue(model.StatusChargeEnable && model.StatusDischargeEnable, "YY=03 XX=00 preserves chg/dis");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x0A, 0x01 }, model, 0x00, "JBD 0xFB YY=0A XX=01 all off");
+            AssertFalse(model.StatusChargeEnable || model.StatusDischargeEnable, "YY=0A XX=01 turns off both");
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x0A, 0x00 }, model, 0x00, "JBD 0xFB YY=0A XX=00 all on");
+            AssertTrue(model.StatusChargeEnable && model.StatusDischargeEnable, "YY=0A XX=00 turns on both");
+
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x02, 0x00 }, model, 0x81, "JBD 0xFB invalid YY=02 -> 0x81");
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x00, 0x02 }, model, 0x81, "JBD 0xFB invalid XX=02 -> 0x81");
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x00 }, model, 0x81, "JBD 0xFB len=1 -> 0x81");
+            InvokeJbd(jbd, 0x5A, 0xFB, new byte[] { 0x00, 0x00, 0x00 }, model, 0x81, "JBD 0xFB len=3 -> 0x81");
+
+            // 2. D-S20: 0xFA write permission & payload validation
+            double origFull = model.FullCapacity;
+            InvokeJbd(jbd, 0x5A, 0xFA, new byte[] { 0x00, 0x00, 0x01, 0x2E, 0xE0 }, model, 0x81, "JBD 0xFA write rejected before factory mode");
+            AssertDoubleEqual(origFull, model.FullCapacity, 0.001, "Model unchanged when 0xFA rejected outside factory");
+
+            InvokeJbd(jbd, 0x5A, 0x00, new byte[] { 0x56, 0x78 }, model, 0x00, "JBD enter factory mode");
+            InvokeJbd(jbd, 0x5A, 0xFA, new byte[] { 0x00, 0x00, 0x02, 0x2E, 0xE0 }, model, 0x81, "JBD 0xFA truncated payload -> 0x81");
+            AssertDoubleEqual(origFull, model.FullCapacity, 0.001, "Model unchanged on truncated 0xFA");
+
+            InvokeJbd(jbd, 0x5A, 0xFA, new byte[] { 0x00, 0x00, 0x00, 0x00, 0x00 }, model, 0x81, "JBD 0xFA countN=0 -> 0x81");
+            AssertDoubleEqual(origFull, model.FullCapacity, 0.001, "Model unchanged on countN=0");
+
+            InvokeJbd(jbd, 0x5A, 0xFA, new byte[] { 0x00, 0x00, 0x01, 0x2E, 0xE0 }, model, 0x00, "JBD 0xFA valid write in factory mode");
+            AssertDoubleEqual(120.0, model.FullCapacity, 0.001, "Model FullCapacity updated to 120.0Ah");
+            InvokeJbd(jbd, 0x5A, 0x01, new byte[0], model, 0x00, "JBD exit factory mode");
+
+            // 3. D-S20: 0xFA Param 29 / 30 / scale / Param 25
+            model = new BmsDataModel();
+            byte[] rP29_30 = InvokeJbd(jbd, 0xA5, 0xFA, new byte[] { 0x00, 29, 2 }, model, 0x00, "JBD 0xFA read Param 29..30 normal");
+            ushort p29Norm = ReadBeU16(rP29_30, 7);
+            ushort p30Norm = ReadBeU16(rP29_30, 9);
+            AssertEqual((ushort)0x0003, p30Norm, "JBD Param 30 == 0x0003");
+            AssertTrue((p29Norm & 0x1000) == 0, "JBD Param 29 Bit12=0 normally");
+
+            model.Current = 400.0;
+            model.FullCapacity = 800.0;
+            model.MaxDischargeCurrent = 400.0;
+            byte[] r03High = InvokeJbd(jbd, 0xA5, 0x03, new byte[0], model, 0x00, "JBD 0x03 high current/cap");
+            AssertTrue((r03High[4 + 20] & 0x80) != 0, "JBD 0x03 FET Bit7=1 in 100mA mode");
+
+            byte[] rP29High = InvokeJbd(jbd, 0xA5, 0xFA, new byte[] { 0x00, 29, 1 }, model, 0x00, "JBD 0xFA Param 29 high");
+            AssertTrue((ReadBeU16(rP29High, 7) & 0x1000) != 0, "JBD Param 29 Bit12=1 in 100mA mode");
+            byte[] rP0High = InvokeJbd(jbd, 0xA5, 0xFA, new byte[] { 0x00, 0, 1 }, model, 0x00, "JBD 0xFA Param 0 high");
+            AssertEqual((ushort)8000, ReadBeU16(rP0High, 7), "JBD Param 0 = 8000 (100mAh)");
+            byte[] rP25High = InvokeJbd(jbd, 0xA5, 0xFA, new byte[] { 0x00, 25, 1 }, model, 0x00, "JBD 0xFA Param 25 high");
+            AssertEqual(unchecked((ushort)(short)-4000), ReadBeU16(rP25High, 7), "JBD Param 25 = -4000 two's complement");
+
+            model.MaxDischargeCurrent = 5000.0;
+            byte[] rP25Clamp = InvokeJbd(jbd, 0xA5, 0xFA, new byte[] { 0x00, 25, 1 }, model, 0x00, "JBD 0xFA Param 25 extreme 5000A");
+            AssertEqual((ushort)0x8000, ReadBeU16(rP25Clamp, 7), "JBD Param 25 extreme clamped to 0x8000");
+
+            InvokeJbd(jbd, 0x5A, 0x00, new byte[] { 0x56, 0x78 }, model, 0x00, "JBD re-enter factory mode");
+            InvokeJbd(jbd, 0x5A, 0xFA, new byte[] { 0x00, 25, 1, 0x80, 0x00 }, model, 0x00, "JBD write Param 25=0x8000 no OverflowException");
+            AssertDoubleEqual(3276.8, model.MaxDischargeCurrent, 0.001, "JBD Param 25=0x8000 sets 3276.8A");
+
+            // 4. D-S20: 0xF6 dynamic resistance length (8S/15S/16S)
+            int[] testCells = new int[] { 8, 15, 16 };
+            for (int i = 0; i < testCells.Length; i++)
+            {
+                model.CellCount = testCells[i];
+                byte[] rF6 = InvokeJbd(jbd, 0xA5, 0xF6, new byte[0], model, 0x00, "JBD 0xF6 " + testCells[i] + "S");
+                AssertEqual((byte)(testCells[i] * 2), rF6[3], "JBD 0xF6 dataLen for " + testCells[i] + "S");
+            }
+        }
+
+        private static void AssertJbdCallbackEcho(byte[] resp, byte[] expectedCb, string msg)
+        {
+            int respCoreLen;
+            AssertTrue(JbdChecksum.VerifyResponse(resp, 0, resp.Length, out respCoreLen), msg + " (VerifyResponse)");
+            int actualCbLen = resp.Length - respCoreLen;
+            AssertEqual(expectedCb.Length, actualCbLen, msg + " (cbLen)");
+            for (int i = 0; i < expectedCb.Length; i++)
+            {
+                AssertEqual(expectedCb[i], resp[respCoreLen + i], msg + " (cb[" + i + "])");
+            }
+        }
+
+        private static void Suite2_JbdCallbackWithEmbeddedDD_AndBackToBack()
+        {
+            JbdBinaryHandler jbd = new JbdBinaryHandler();
+            BmsDataModel model = new BmsDataModel();
+            byte[] buf = new byte[1024];
+            bool resetIdle;
+
+            byte[] req03 = JbdChecksum.BuildRequest(0xA5, 0x03, new byte[0]);
+            byte[] req04 = JbdChecksum.BuildRequest(0xA5, 0x04, new byte[0]);
+
+            // 1. 4B CALLBACK_ID containing 0xDD
+            byte[][] embeddedCbs = new byte[][]
+            {
+                new byte[] { 0xDD, 0x01, 0x02, 0x03 },
+                new byte[] { 0x11, 0xDD, 0x22, 0x33 },
+                new byte[] { 0xDD, 0xA5, 0x03, 0x00 }
+            };
+            for (int i = 0; i < embeddedCbs.Length; i++)
+            {
+                byte[] cb = embeddedCbs[i];
+                byte[] full = new byte[req03.Length + cb.Length];
+                Array.Copy(req03, 0, full, 0, req03.Length);
+                Array.Copy(cb, 0, full, req03.Length, cb.Length);
+
+                int coreLen, cbLen;
+                AssertTrue(JbdChecksum.VerifyRequest(full, 0, full.Length, out coreLen, out cbLen), "VerifyRequest embedded DD #" + i);
+                AssertEqual(4, cbLen, "VerifyRequest cbLen==4 #" + i);
+
+                Array.Copy(full, 0, buf, 0, full.Length);
+                int len = full.Length;
+                byte[] ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+                AssertBytesEqual(full, ext, "TryExtractSlaveFrame embedded DD #" + i);
+                AssertEqual(0, len, "Buffer empty after embedded DD #" + i);
+
+                byte[] resp = InvokeSlaveQuery(jbd, ext, model, 1);
+                AssertJbdCallbackEcho(resp, cb, "Slave echoes embedded DD cb #" + i);
+            }
+
+            // 2. 1B CALLBACK_ID = {0xDD} at idleMs=8
+            byte[] cb1 = new byte[] { 0xDD };
+            byte[] full1 = new byte[req03.Length + 1];
+            Array.Copy(req03, 0, full1, 0, req03.Length);
+            full1[req03.Length] = 0xDD;
+            Array.Copy(full1, 0, buf, 0, full1.Length);
+            int len1 = full1.Length;
+            AssertTrue(SerialCommManager.TryExtractSlaveFrame(buf, ref len1, 5, out resetIdle) == null, "1B cb {0xDD} waits at idleMs=5");
+            byte[] ext1 = SerialCommManager.TryExtractSlaveFrame(buf, ref len1, 8, out resetIdle);
+            AssertBytesEqual(full1, ext1, "1B cb {0xDD} extracted at idleMs=8");
+            AssertEqual(0, len1, "Buffer empty after 1B cb");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, ext1, model, 1), cb1, "Slave echoes 1B {0xDD}");
+
+            // 3. Back-to-back without callback [Frame1][Frame2]
+            Array.Copy(req03, 0, buf, 0, req03.Length);
+            Array.Copy(req04, 0, buf, req03.Length, req04.Length);
+            int lenBt = req03.Length + req04.Length;
+            byte[] bt1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenBt, 0, out resetIdle);
+            AssertBytesEqual(req03, bt1, "Back-to-back no-cb extracts Frame1");
+            AssertEqual(req04.Length, lenBt, "Frame2 remains after Frame1");
+            byte[] bt2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenBt, 8, out resetIdle);
+            AssertBytesEqual(req04, bt2, "Back-to-back no-cb extracts Frame2");
+            AssertEqual(0, lenBt, "Buffer empty after Frame2");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, bt1, model, 1), new byte[0], "Frame1 no-cb echo");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, bt2, model, 1), new byte[0], "Frame2 no-cb echo");
+
+            // 4. Back-to-back with {0xDD, 0x11, 0x22, 0x33} + Frame2
+            byte[] cbSticky = new byte[] { 0xDD, 0x11, 0x22, 0x33 };
+            byte[] frame1WithCb = new byte[req03.Length + 4];
+            Array.Copy(req03, 0, frame1WithCb, 0, req03.Length);
+            Array.Copy(cbSticky, 0, frame1WithCb, req03.Length, 4);
+
+            Array.Copy(frame1WithCb, 0, buf, 0, frame1WithCb.Length);
+            Array.Copy(req04, 0, buf, frame1WithCb.Length, req04.Length);
+            int lenSt = frame1WithCb.Length + req04.Length;
+
+            byte[] st1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenSt, 0, out resetIdle);
+            AssertBytesEqual(frame1WithCb, st1, "Sticky Frame1+{DD,11,22,33} extracted intact");
+            AssertEqual(req04.Length, lenSt, "Sticky Frame2 remains in buffer");
+            byte[] st2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenSt, 8, out resetIdle);
+            AssertBytesEqual(req04, st2, "Sticky Frame2 extracted intact");
+            AssertEqual(0, lenSt, "Buffer empty after sticky Frame2");
+
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, st1, model, 1), cbSticky, "Sticky Frame1 echoes {DD,11,22,33}");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, st2, model, 1), new byte[0], "Sticky Frame2 echoes empty cb");
+
+            // 5. Scenario A: [Frame1(7B)] + [partial Frame2 5B: DD A5 04 00 FF] at idleMs=0
+            Array.Copy(req03, 0, buf, 0, req03.Length);
+            Array.Copy(req04, 0, buf, req03.Length, 5);
+            int lenA = req03.Length + 5;
+            byte[] extA1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenA, 0, out resetIdle);
+            AssertBytesEqual(req03, extA1, "Scenario A extracts Frame1 intact");
+            AssertEqual(5, lenA, "Scenario A leaves 5B partial Frame2");
+            Array.Copy(req04, 5, buf, lenA, 2);
+            lenA += 2;
+            byte[] extA2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenA, 8, out resetIdle);
+            AssertBytesEqual(req04, extA2, "Scenario A extracts completed Frame2");
+            AssertEqual(0, lenA, "Scenario A buffer empty");
+
+            // 6. Scenario B: [Frame1(7B)] + [1B CB: 0x11] + [partial Frame2 4B: DD A5 04 00] at idleMs=0
+            byte[] f1Cb11 = new byte[req03.Length + 1];
+            Array.Copy(req03, 0, f1Cb11, 0, req03.Length);
+            f1Cb11[req03.Length] = 0x11;
+            Array.Copy(f1Cb11, 0, buf, 0, f1Cb11.Length);
+            Array.Copy(req04, 0, buf, f1Cb11.Length, 4);
+            int lenB = f1Cb11.Length + 4;
+            byte[] extB1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenB, 0, out resetIdle);
+            AssertBytesEqual(f1Cb11, extB1, "Scenario B extracts Frame1 + 0x11 (8B)");
+            AssertEqual(4, lenB, "Scenario B leaves 4B partial Frame2");
+            Array.Copy(req04, 4, buf, lenB, 3);
+            lenB += 3;
+            byte[] extB2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenB, 8, out resetIdle);
+            AssertBytesEqual(req04, extB2, "Scenario B extracts completed Frame2");
+            AssertEqual(0, lenB, "Scenario B buffer empty");
+
+            // 7. Scenario C: [Frame1(7B)] + [partial 0xFA Frame2 6B] at idleMs=0
+            byte[] reqFa = JbdChecksum.BuildRequest(0xA5, 0xFA, new byte[] { 0x00, 0x00, 0x01 });
+            AssertEqual(10, reqFa.Length, "Scenario C reqFa len == 10");
+            Array.Copy(req03, 0, buf, 0, req03.Length);
+            Array.Copy(reqFa, 0, buf, req03.Length, 6);
+            int lenC = req03.Length + 6;
+            byte[] extC1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenC, 0, out resetIdle);
+            AssertBytesEqual(req03, extC1, "Scenario C extracts Frame1 intact");
+            AssertEqual(6, lenC, "Scenario C leaves 6B partial 0xFA");
+            Array.Copy(reqFa, 6, buf, lenC, 4);
+            lenC += 4;
+            byte[] extC2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenC, 8, out resetIdle);
+            AssertBytesEqual(reqFa, extC2, "Scenario C extracts completed 0xFA (10B)");
+            AssertEqual(0, lenC, "Scenario C buffer empty");
+
+            // 8. Scenario D: [Frame1(7B)] + [4B CB: {0xDD, 0xA5, 0x03, 0x00}] + [complete Frame2(7B)] at idleMs=0
+            byte[] cbD = new byte[] { 0xDD, 0xA5, 0x03, 0x00 };
+            byte[] f1CbD = new byte[req03.Length + 4];
+            Array.Copy(req03, 0, f1CbD, 0, req03.Length);
+            Array.Copy(cbD, 0, f1CbD, req03.Length, 4);
+            Array.Copy(f1CbD, 0, buf, 0, f1CbD.Length);
+            Array.Copy(req04, 0, buf, f1CbD.Length, req04.Length);
+            int lenD = f1CbD.Length + req04.Length;
+            byte[] extD1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenD, 0, out resetIdle);
+            AssertBytesEqual(f1CbD, extD1, "Scenario D extracts Frame1 + {DD,A5,03,00} (11B)");
+            AssertEqual(req04.Length, lenD, "Scenario D leaves complete Frame2 (7B)");
+            byte[] extD2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenD, 8, out resetIdle);
+            AssertBytesEqual(req04, extD2, "Scenario D extracts complete Frame2 (7B)");
+            AssertEqual(0, lenD, "Scenario D buffer empty");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extD1, model, 1), cbD, "Scenario D echoes {DD,A5,03,00}");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extD2, model, 1), new byte[0], "Scenario D Frame2 echoes empty cb");
+
+            // 9. Scenario E: [Frame1(7B)] + [2B CB: {0xDD, 0xA5}] + [complete Frame2(7B)] at idleMs=0
+            byte[] cbE = new byte[] { 0xDD, 0xA5 };
+            byte[] f1CbE = new byte[req03.Length + 2];
+            Array.Copy(req03, 0, f1CbE, 0, req03.Length);
+            Array.Copy(cbE, 0, f1CbE, req03.Length, 2);
+            Array.Copy(f1CbE, 0, buf, 0, f1CbE.Length);
+            Array.Copy(req04, 0, buf, f1CbE.Length, req04.Length);
+            int lenE = f1CbE.Length + req04.Length;
+            byte[] extE1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenE, 0, out resetIdle);
+            AssertBytesEqual(f1CbE, extE1, "Scenario E extracts Frame1 + {DD,A5} (9B)");
+            AssertEqual(req04.Length, lenE, "Scenario E leaves complete Frame2 (7B)");
+            byte[] extE2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenE, 8, out resetIdle);
+            AssertBytesEqual(req04, extE2, "Scenario E extracts complete Frame2 (7B)");
+            AssertEqual(0, lenE, "Scenario E buffer empty");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extE1, model, 1), cbE, "Scenario E echoes {DD,A5}");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extE2, model, 1), new byte[0], "Scenario E Frame2 echoes empty cb");
+
+            // 10. Scenario F: [Frame1(7B)] + [4B CB: {0xDD, 0xA5, 0x03, 0x05}] + [complete Frame2(7B)] at idleMs=0
+            byte[] cbF = new byte[] { 0xDD, 0xA5, 0x03, 0x05 };
+            byte[] f1CbF = new byte[req03.Length + 4];
+            Array.Copy(req03, 0, f1CbF, 0, req03.Length);
+            Array.Copy(cbF, 0, f1CbF, req03.Length, 4);
+            Array.Copy(f1CbF, 0, buf, 0, f1CbF.Length);
+            Array.Copy(req04, 0, buf, f1CbF.Length, req04.Length);
+            int lenF = f1CbF.Length + req04.Length;
+            byte[] extF1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenF, 0, out resetIdle);
+            AssertBytesEqual(f1CbF, extF1, "Scenario F extracts Frame1 + {DD,A5,03,05} (11B)");
+            AssertEqual(req04.Length, lenF, "Scenario F leaves complete Frame2 (7B)");
+            byte[] extF2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenF, 8, out resetIdle);
+            AssertBytesEqual(req04, extF2, "Scenario F extracts complete Frame2 (7B)");
+            AssertEqual(0, lenF, "Scenario F buffer empty");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extF1, model, 1), cbF, "Scenario F echoes {DD,A5,03,05}");
+            AssertJbdCallbackEcho(InvokeSlaveQuery(jbd, extF2, model, 1), new byte[0], "Scenario F Frame2 echoes empty cb");
+
+            // 11. Scenario G: [Frame1(7B)] + [4B CB: {0xDD, 0x11, 0x22, 0x33}] + [partial Frame2 3B: DD A5 04] at idleMs=0
+            Array.Copy(frame1WithCb, 0, buf, 0, frame1WithCb.Length);
+            Array.Copy(req04, 0, buf, frame1WithCb.Length, 3);
+            int lenG = frame1WithCb.Length + 3;
+            byte[] extG1 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenG, 0, out resetIdle);
+            AssertBytesEqual(frame1WithCb, extG1, "Scenario G extracts Frame1 + {DD,11,22,33} (11B)");
+            AssertEqual(3, lenG, "Scenario G leaves 3B partial Frame2");
+            Array.Copy(req04, 3, buf, lenG, 4);
+            lenG += 4;
+            byte[] extG2 = SerialCommManager.TryExtractSlaveFrame(buf, ref lenG, 8, out resetIdle);
+            AssertBytesEqual(req04, extG2, "Scenario G extracts completed Frame2 (7B)");
+            AssertEqual(0, lenG, "Scenario G buffer empty");
         }
     }
 }

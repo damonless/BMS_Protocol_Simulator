@@ -79,10 +79,9 @@ namespace BMS_Protocol_Simulator
             return (ushort)((~sum + 1) & 0xFFFF);
         }
 
-        public static bool VerifyRequest(byte[] buffer, int offset, int totalLength, out int frameCoreLen, out int callbackLen)
+        private static bool TryVerifyRequestCore(byte[] buffer, int offset, int totalLength, out int frameCoreLen)
         {
             frameCoreLen = 0;
-            callbackLen = 0;
             if (buffer == null || totalLength < 7 || offset < 0 || offset + totalLength > buffer.Length)
                 return false;
 
@@ -107,13 +106,52 @@ namespace BMS_Protocol_Simulator
             if (expectedChk != calcChk)
                 return false;
 
+            return true;
+        }
+
+        public static bool VerifyRequest(byte[] buffer, int offset, int totalLength, out int frameCoreLen, out int callbackLen)
+        {
+            frameCoreLen = 0;
+            callbackLen = 0;
+            if (!TryVerifyRequestCore(buffer, offset, totalLength, out frameCoreLen))
+                return false;
+
             int extra = totalLength - frameCoreLen;
             if (extra > 0)
             {
                 int maxCb = Math.Min(4, extra);
+                for (int k = 0; k <= maxCb; k++)
+                {
+                    if (k >= extra) break;
+                    int nextPos = offset + frameCoreLen + k;
+                    if (buffer[nextPos] == 0xDD)
+                    {
+                        int nextLen = totalLength - (nextPos - offset);
+                        int nextCoreLen;
+                        if (TryVerifyRequestCore(buffer, nextPos, nextLen, out nextCoreLen) ||
+                            VerifyResponse(buffer, nextPos, nextLen, out nextCoreLen))
+                        {
+                            callbackLen = k;
+                            return true;
+                        }
+                    }
+                }
+
                 for (int k = 0; k < maxCb; k++)
                 {
-                    if (buffer[offset + frameCoreLen + k] == 0xDD) break;
+                    int nextPos = offset + frameCoreLen + k;
+                    if (extra > 4 && buffer[nextPos] == 0xDD)
+                    {
+                        int nextLen = totalLength - (nextPos - offset);
+                        if (nextLen >= 2 && (buffer[nextPos + 1] == 0xA5 || buffer[nextPos + 1] == 0x5A))
+                        {
+                            bool isPartialNextFrame = (nextLen < 4) || (nextLen < 4 + buffer[nextPos + 3] + 3);
+                            if (isPartialNextFrame)
+                            {
+                                break;
+                            }
+                        }
+                    }
                     callbackLen++;
                 }
             }
@@ -1531,12 +1569,81 @@ namespace BMS_Protocol_Simulator
             get { return "PYLONTECH (RS485 ASCII)"; }
         }
 
+        private static bool IsHexString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        private static ushort ClampUInt16(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded <= 0.0) return 0;
+            if (rounded >= 65535.0) return ushort.MaxValue;
+            return (ushort)rounded;
+        }
+
+        private static short ClampInt16(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded >= 32767.0) return short.MaxValue;
+            if (rounded <= -32768.0) return short.MinValue;
+            return (short)rounded;
+        }
+
+        private static short ClampInt16Positive(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded <= 0.0) return 0;
+            if (rounded >= 32767.0) return short.MaxValue;
+            return (short)rounded;
+        }
+
+        private static uint ClampUInt24(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded <= 0.0) return 0u;
+            if (rounded >= 16777215.0) return 0xFFFFFFu;
+            return (uint)rounded;
+        }
+
+        private static void AppendFixedAsciiHex(StringBuilder sb, string text, int totalBytes)
+        {
+            int len = string.IsNullOrEmpty(text) ? 0 : Math.Min(totalBytes, text.Length);
+            for (int i = 0; i < len; i++)
+            {
+                sb.Append(((byte)text[i]).ToString("X2"));
+            }
+            for (int i = len; i < totalBytes; i++)
+            {
+                sb.Append("00");
+            }
+        }
+
+        private static bool IsMatchingSlaveAdr(byte adrVal, bool replyAllIds, int specificId)
+        {
+            if (adrVal == 0x00 || adrVal == 0xFF) return false;
+            if (replyAllIds) return true;
+
+            int group = (adrVal >> 4) & 0x0F;
+            int unit = adrVal & 0x0F;
+            if (adrVal == specificId) return true;
+            return group <= 7 && unit != 0 &&
+                   (unit == specificId || (specificId >= 1 && specificId <= 14 && unit == specificId + 1));
+        }
+
         public bool TryProcessQuery(byte[] rxBuffer, int rxLength, BmsDataModel model, bool replyAllIds, int specificId, out byte[] txResponse, out string decodedInfo)
         {
             txResponse = null;
             decodedInfo = "";
 
-            if (rxLength < 18) return false;
+            if (rxBuffer == null || rxLength < 18 || rxLength > rxBuffer.Length) return false;
             if (rxBuffer[0] != (byte)'~' || rxBuffer[rxLength - 1] != 0x0D) return false;
 
             byte[] frameSlice = rxBuffer;
@@ -1551,352 +1658,432 @@ namespace BMS_Protocol_Simulator
             if (asciiStr.Length < 18) return false;
 
             // 提取协议字段: ~ VER(2) ADR(2) CID1(2) CID2(2) LENGTH(4) [INFO] CHKSUM(4) \r
-            string ver = asciiStr.Substring(1, 2);
-            string adrStr = asciiStr.Substring(3, 2);
-            string cid1 = asciiStr.Substring(5, 2).ToUpper();
-            string cid2 = asciiStr.Substring(7, 2).ToUpper();
+            string ver = asciiStr.Substring(1, 2).ToUpperInvariant();
+            string adrStr = asciiStr.Substring(3, 2).ToUpperInvariant();
+            string cid1 = asciiStr.Substring(5, 2).ToUpperInvariant();
+            string cid2 = asciiStr.Substring(7, 2).ToUpperInvariant();
+            string lenField = asciiStr.Substring(9, 4).ToUpperInvariant();
 
+            if (!IsHexString(ver) || !IsHexString(adrStr) || !IsHexString(cid1) || !IsHexString(cid2) || !IsHexString(lenField))
+                return false;
             if (cid1 != "46") return false;
 
             byte adrVal = 0;
-            byte.TryParse(adrStr, System.Globalization.NumberStyles.HexNumber, null, out adrVal);
+            if (!byte.TryParse(adrStr, System.Globalization.NumberStyles.HexNumber, null, out adrVal))
+                return false;
 
-            // 地址过滤 (如果未开启全ID应答)
-            if (!replyAllIds)
+            if (adrVal == 0x00 || adrVal == 0xFF)
             {
-                // specificId 匹配直接数值(如1或2)、单组(0x02+ID-1)或多组高低位
-                if (adrVal != specificId && (adrVal & 0x0F) != specificId && adrVal != (0x10 + specificId))
-                {
-                    decodedInfo = string.Format("收到对 ADR:{0} 的查询 (已按单包规则忽略)", adrStr);
-                    return false;
-                }
+                decodedInfo = string.Format("收到对保留 ADR:{0} 的查询 (已按 Pylontech V3.6 规范拒绝)", adrStr);
+                return false;
+            }
+
+            if (!IsMatchingSlaveAdr(adrVal, replyAllIds, specificId))
+            {
+                decodedInfo = string.Format("收到对 ADR:{0} 的查询 (已按单包规则忽略)", adrStr);
+                return false;
             }
 
             string infoData = "";
             string rtnCode = "00"; // 00H = Normal
 
-            lock (model.SyncRoot)
+            ushort lenWord = 0;
+            ushort.TryParse(lenField, System.Globalization.NumberStyles.HexNumber, null, out lenWord);
+            int rxLenid = lenWord & 0x0FFF;
+            int rxLchk = (lenWord >> 12) & 0x0F;
+            int expectedLchk = (~(((rxLenid >> 8) & 0x0F) + ((rxLenid >> 4) & 0x0F) + (rxLenid & 0x0F)) + 1) & 0x0F;
+            string rxInfo = "";
+
+            if (cid2 != "4F" && ver != "20")
             {
-                // ─────────────────────────────────────────────────────────────
-                // 1. 系统级通信指令 (Chapter 2: 60H, 61H, 62H, 63H, 64H)
-                // ─────────────────────────────────────────────────────────────
-                if (cid2 == "60") // 2.1 获取电池组系统基本信息 (Page 12-13)
+                rtnCode = "01"; // VER error
+                decodedInfo = string.Format("[PYLON] 异常应答 ADR:{0}, CID2={1} -> RTN=01 (VER={2} 错误)", adrStr, cid2, ver);
+            }
+            else if (rxLchk != expectedLchk)
+            {
+                rtnCode = "03"; // LCHKSUM error
+                decodedInfo = string.Format("[PYLON] 异常应答 ADR:{0}, CID2={1} -> RTN=03 (LCHKSUM 错误)", adrStr, cid2);
+            }
+            else if ((rxLenid & 1) != 0 || asciiStr.Length != 18 + rxLenid)
+            {
+                rtnCode = "05"; // Format error (LENID 为奇数或与实际帧长不一致)
+                decodedInfo = string.Format("[PYLON] 异常应答 ADR:{0}, CID2={1} -> RTN=05 (LENID={2} 格式/长度错误)", adrStr, cid2, rxLenid);
+            }
+            else
+            {
+                if (rxLenid > 0)
                 {
-                    StringBuilder sb = new StringBuilder();
-                    // 1. 主机设备名称 (10 字节 ASCII -> 20 HEX字符)
-                    string batName = "Force_L   "; // 10 chars
-                    foreach (char c in batName) sb.Append(((byte)c).ToString("X2"));
-
-                    // 2. 主机厂商名称 (20 字节 ASCII -> 40 HEX字符)
-                    string mfgName = "Pylon               "; // 20 chars
-                    foreach (char c in mfgName) sb.Append(((byte)c).ToString("X2"));
-
-                    // 3. 主机软件版本 (2 字节 -> 4 HEX字符)
-                    sb.Append("0100"); // V1.0
-
-                    // 4. 电池数量 (1 字节 -> 2 HEX字符)
-                    sb.Append("01"); // 1 台电池包
-
-                    // 5. 电池 1 的条形码 (16 字节 ASCII -> 32 HEX字符)
-                    string barcode = "PYLON20260817001"; // 16 chars
-                    foreach (char c in barcode) sb.Append(((byte)c).ToString("X2"));
-
-                    infoData = sb.ToString();
-                    decodedInfo = string.Format("[PYLON-60H System Basic] 响应系统基本信息: 1台电池, Force_L / Pylon, V1.0");
-                }
-                else if (cid2 == "61") // 2.2 获取电池组系统运行模拟量信息 (Page 14-16, 26项, 49字节 / 98 HEX字符)
-                {
-                    int uVoltMv = (int)Math.Max(0, Math.Min(65535, Math.Round(model.Voltage * 1000)));
-                    // 电流: 2 字节有符号整数, 精度 0.01A (10mA, PDF p.14 Accuracy 2, 与 3KU/6KU 固件解析一致)
-                    short sCurr10Ma = (short)Math.Max(-32768, Math.Min(32767, Math.Round(model.Current * 100)));
-                    byte uSoc = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOC)));
-                    byte uSoh = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOH)));
-
-                    int cellCount = model.GetEffectiveCellCount();
-                    ushort cellVoltMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round((model.Voltage / cellCount) * 1000)));
-                    ushort cellVoltMax, cellVoltMin;
-                    model.GetCellMillivolts(0, cellCount, out cellVoltMax, out cellVoltMin);
-
-                    // 温度: 绝对开尔文温度 * 10 (Kelvin: 0.1K, e.g. 29.0°C = 290 + 2731 = 3021; 常态无偏置，仅告警时附加温差)
-                    ushort uKelvinAvg = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.Temperature * 10 + 2731)));
-                    ushort uKelvinMax = (ushort)Math.Min(65535, uKelvinAvg + (model.WarnHighTemp ? 40 : 0));
-                    ushort uKelvinMin = (ushort)Math.Max(0, uKelvinAvg - (model.WarnLowTemp ? 40 : 0));
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append(((ushort)uVoltMv).ToString("X4"));          // 1. 电池组系统总平均电压 (mV)
-                    sb.Append(((ushort)sCurr10Ma).ToString("X4"));         // 2. 电池组系统总电流 (10mA, 有符号)
-                    sb.Append(uSoc.ToString("X2"));                       // 3. 电池组系统 SOC (%)
-                    sb.Append(((ushort)Math.Max(0, Math.Min(65535, model.CycleCount))).ToString("X4")); // 4. 平均循环次数
-                    sb.Append(((ushort)Math.Max(0, Math.Min(65535, model.CycleCount))).ToString("X4")); // 5. 最大循环次数
-                    sb.Append(uSoh.ToString("X2"));                       // 6. 平均 SOH (%)
-                    sb.Append(uSoh.ToString("X2"));                       // 7. 最小 SOH (%)
-                    sb.Append(cellVoltMax.ToString("X4"));                 // 8. 单芯最高电压 (mV)
-                    sb.Append("0001");                                    // 9. 单芯最高电压所在模块 (组0 模块1)
-                    sb.Append(cellVoltMin.ToString("X4"));                 // 10. 单芯最低电压 (mV)
-                    sb.Append("0001");                                    // 11. 单芯最低电压所在模块
-                    sb.Append(uKelvinAvg.ToString("X4"));                  // 12. 单芯平均温度 (0.1K)
-                    sb.Append(uKelvinMax.ToString("X4"));                  // 13. 单芯最高温度
-                    sb.Append("0001");                                    // 14. 单芯最高温度所在模块
-                    sb.Append(uKelvinMin.ToString("X4"));                  // 15. 单芯最低温度
-                    sb.Append("0001");                                    // 16. 单芯最低温度所在模块
-                    sb.Append(uKelvinAvg.ToString("X4"));                  // 17. MOSFET 平均温度
-                    sb.Append(uKelvinMax.ToString("X4"));                  // 18. MOSFET 最高温度
-                    sb.Append("0001");                                    // 19. MOSFET 最高温度所在模块
-                    sb.Append(uKelvinMin.ToString("X4"));                  // 20. MOSFET 最低温度
-                    sb.Append("0001");                                    // 21. MOSFET 最低温度所在模块
-                    sb.Append(uKelvinAvg.ToString("X4"));                  // 22. BMS 平均温度
-                    sb.Append(uKelvinMax.ToString("X4"));                  // 23. BMS 最高温度
-                    sb.Append("0001");                                    // 24. BMS 最高温度所在模块
-                    sb.Append(uKelvinMin.ToString("X4"));                  // 25. BMS 最低温度
-                    sb.Append("0001");                                    // 26. BMS 最低温度所在模块
-
-                    infoData = sb.ToString();
-                    string statusTag61 = "";
-                    if (model.HasProtection) statusTag61 += string.Format(" [保护跳闸: {0}]", model.GetActiveProtectionsSummary());
-                    if (model.HasWarning) statusTag61 += string.Format(" [告警提示: {0}]", model.GetActiveWarningsSummary());
-
-                    decodedInfo = string.Format("[PYLON-61H System Analog] 应答系统模拟量: 总压={0:F2}V, 电流={1:F2}A, SOC={2:F0}%, SOH={3:F0}%, 温度={4:F1}°C, 单芯={5}串({6}~{7}mV){8}",
-                        model.Voltage, model.Current, model.SOC, model.SOH, model.Temperature, cellCount, cellVoltMin, cellVoltMax, statusTag61);
-                }
-                else if (cid2 == "62") // 2.3 获取电池组系统状态告警量信息 (Page 17-18, 4字节 / 8 HEX字符)
-                {
-                    byte warn1 = 0;
-                    if (model.WarnGlobalOverVolt) warn1 |= (0x80 | 0x20);  // Bit 7: 模块总压高压, Bit 5: 单芯电压高压 (兼容3KU/6KU)
-                    if (model.WarnGlobalUnderVolt) warn1 |= (0x40 | 0x10); // Bit 6: 模块总压低压, Bit 4: 单芯电压低压
-                    if (model.WarnSingleOverVolt) warn1 |= (0x80 | 0x20);  // 修正为过压位: Bit 7 模块总压高压, Bit 5 单芯高压 (兼容3KU/6KU)
-                    if (model.WarnSingleUnderVolt) warn1 |= (0x10 | 0x40); // 兼容3KU 0x1000 及 6KU 0x1000 校验
-                    if (model.WarnHighTemp) warn1 |= (0x08 | 0x02);        // Bit 3: 单芯高温, Bit 1: MOSFET 高温 (3KU检测0x0900)
-                    if (model.WarnLowTemp) warn1 |= 0x04;                  // Bit 2: 单芯低温 (3KU检测0x0400)
-                    if (model.WarnVoltDiff) warn1 |= 0x01;                 // Bit 0: 单芯电压一致性告警
-
-                    byte warn2 = 0;
-                    if (model.WarnVoltDiff) warn2 |= 0x80;                 // Bit 7: 单芯温度一致性告警
-                    if (model.WarnOverCurrent) warn2 |= (0x40 | 0x20);     // Bit 6: 充电过流, Bit 5: 放电过流 (3KU检测0x0060)
-                    if (model.ProtSystemFault) warn2 |= 0x10;              // Bit 4: 内部通信错误
-
-                    byte prot1 = 0;
-                    if (model.ProtOverVolt) prot1 |= (0x80 | 0x20);        // 0xA0: 模块总压/单芯过压保护 (3KU检测0xA000)
-                    if (model.ProtUnderVolt) prot1 |= (0x40 | 0x10);       // 0x50: 模块总压/单芯欠压保护 (3KU检测0x5000)
-                    if (model.ProtHighTemp) prot1 |= (0x08 | 0x02);        // 0x0A: 单芯/MOSFET过温保护 (3KU检测0x0A00)
-                    if (model.ProtUnderTemp) prot1 |= 0x04;                // 0x04: 单芯欠温保护 (3KU检测0x0400)
-
-                    byte prot2 = 0;
-                    if (model.ProtOverCurrent) prot2 |= (0x40 | 0x20);     // 0x60: 充放电过流保护 (3KU检测0x0060)
-                    if (model.ProtSystemFault || model.ProtShortCircuit || model.ProtSoftStart) prot2 |= 0x08; // 0x08: 系统故障保护 (3KU检测0x0008)
-
-                    infoData = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}", warn1, warn2, prot1, prot2);
-                    if (model.HasProtection)
+                    rxInfo = asciiStr.Substring(13, rxLenid).ToUpperInvariant();
+                    if (!IsHexString(rxInfo))
                     {
-                        decodedInfo = string.Format("[PYLON-62H 保护跳闸: {0}] Prot1=0x{1:X2}, Prot2=0x{2:X2}, Warn1=0x{3:X2}, Warn2=0x{4:X2}",
-                            model.GetActiveProtectionsSummary(), prot1, prot2, warn1, warn2);
+                        rtnCode = "05"; // Format error (INFO 非纯 Hex)
+                        decodedInfo = string.Format("[PYLON] 异常应答 ADR:{0}, CID2={1} -> RTN=05 (INFO 非纯 Hex)", adrStr, cid2);
                     }
-                    else if (model.HasWarning)
+                }
+            }
+
+            if (rtnCode == "00")
+            {
+                string cmdVal = (rxInfo.Length == 2 && rxInfo != "FF") ? rxInfo : adrStr;
+
+                lock (model.SyncRoot)
+                {
+                    // ─────────────────────────────────────────────────────────────
+                    // 1. 系统级通信指令 (Chapter 2: 60H, 61H, 62H, 63H, 64H)
+                    // ─────────────────────────────────────────────────────────────
+                    if (cid2 == "60") // 2.1 获取电池组系统基本信息 (49B / 98 HEX)
                     {
-                        decodedInfo = string.Format("[PYLON-62H 告警提示: {0}] Warn1=0x{1:X2}, Warn2=0x{2:X2}",
-                            model.GetActiveWarningsSummary(), warn1, warn2);
+                        StringBuilder sb = new StringBuilder();
+                        AppendFixedAsciiHex(sb, "Force_L", 10);          // 1. 主机设备名称 (10B NUL填充)
+                        AppendFixedAsciiHex(sb, "Pylon", 20);            // 2. 主机厂商名称 (20B NUL填充)
+                        sb.Append("0100");                               // 3. 主机软件版本 (2B)
+                        sb.Append("01");                                 // 4. 电池数量 (1B)
+                        AppendFixedAsciiHex(sb, "PYLON20260817001", 16); // 5. 电池 1 条形码 (16B)
+
+                        infoData = sb.ToString();
+                        decodedInfo = "[PYLON-60H System Basic] 响应系统基本信息: 1台电池, Force_L / Pylon, V1.0";
+                    }
+                    else if (cid2 == "61") // 2.2 获取电池组系统运行模拟量信息 (26项, 49B / 98 HEX)
+                    {
+                        ushort uVoltMv = ClampUInt16(model.Voltage * 1000.0);
+                        // 电流: 2 字节有符号整数, 精度 0.01A (10mA, H1 严格保持 0.01A)
+                        short sCurr10Ma = ClampInt16(model.Current * 100.0);
+                        byte uSoc = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOC)));
+                        byte uSoh = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOH)));
+
+                        int cellCount = model.GetEffectiveCellCount();
+                        ushort cellVoltMax, cellVoltMin;
+                        model.GetCellMillivolts(0, cellCount, out cellVoltMax, out cellVoltMin);
+
+                        int groupByte = (((adrVal >> 4) & 0x0F) <= 7) ? ((adrVal >> 4) & 0x0F) : 0;
+                        int modByte = Math.Max(2, adrVal & 0x0F);
+                        string modTag = string.Format("{0:X2}{1:X2}", groupByte, modByte);
+
+                        // 温度: 绝对开尔文温度 * 10 (0.1K)
+                        ushort uKelvinAvg = ClampUInt16(model.Temperature * 10.0 + 2731.0);
+                        ushort uKelvinMax = (ushort)Math.Min(65535, uKelvinAvg + (model.WarnHighTemp ? 40 : 0));
+                        ushort uKelvinMin = (ushort)Math.Max(0, uKelvinAvg - (model.WarnLowTemp ? 40 : 0));
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append(uVoltMv.ToString("X4"));               // 1. 电池组系统总平均电压 (mV)
+                        sb.Append(((ushort)sCurr10Ma).ToString("X4"));   // 2. 电池组系统总电流 (10mA, 有符号)
+                        sb.Append(uSoc.ToString("X2"));                  // 3. 电池组系统 SOC (%)
+                        sb.Append(((ushort)Math.Max(0, Math.Min(65535, model.CycleCount))).ToString("X4")); // 4. 平均循环次数
+                        sb.Append(((ushort)Math.Max(0, Math.Min(65535, model.CycleCount))).ToString("X4")); // 5. 最大循环次数
+                        sb.Append(uSoh.ToString("X2"));                  // 6. 平均 SOH (%)
+                        sb.Append(uSoh.ToString("X2"));                  // 7. 最小 SOH (%)
+                        sb.Append(cellVoltMax.ToString("X4"));           // 8. 单芯最高电压 (mV)
+                        sb.Append(modTag);                               // 9. 单芯最高电压所在模块
+                        sb.Append(cellVoltMin.ToString("X4"));           // 10. 单芯最低电压 (mV)
+                        sb.Append(modTag);                               // 11. 单芯最低电压所在模块
+                        sb.Append(uKelvinAvg.ToString("X4"));            // 12. 单芯平均温度 (0.1K)
+                        sb.Append(uKelvinMax.ToString("X4"));            // 13. 单芯最高温度
+                        sb.Append(modTag);                               // 14. 单芯最高温度所在模块
+                        sb.Append(uKelvinMin.ToString("X4"));            // 15. 单芯最低温度
+                        sb.Append(modTag);                               // 16. 单芯最低温度所在模块
+                        sb.Append(uKelvinAvg.ToString("X4"));            // 17. MOSFET 平均温度
+                        sb.Append(uKelvinMax.ToString("X4"));            // 18. MOSFET 最高温度
+                        sb.Append(modTag);                               // 19. MOSFET 最高温度所在模块
+                        sb.Append(uKelvinMin.ToString("X4"));            // 20. MOSFET 最低温度
+                        sb.Append(modTag);                               // 21. MOSFET 最低温度所在模块
+                        sb.Append(uKelvinAvg.ToString("X4"));            // 22. BMS 平均温度
+                        sb.Append(uKelvinMax.ToString("X4"));            // 23. BMS 最高温度
+                        sb.Append(modTag);                               // 24. BMS 最高温度所在模块
+                        sb.Append(uKelvinMin.ToString("X4"));            // 25. BMS 最低温度
+                        sb.Append(modTag);                               // 26. BMS 最低温度所在模块
+
+                        infoData = sb.ToString();
+                        string statusTag61 = "";
+                        if (model.HasProtection) statusTag61 += string.Format(" [保护跳闸: {0}]", model.GetActiveProtectionsSummary());
+                        if (model.HasWarning) statusTag61 += string.Format(" [告警提示: {0}]", model.GetActiveWarningsSummary());
+
+                        decodedInfo = string.Format("[PYLON-61H System Analog] 应答系统模拟量: 总压={0:F2}V, 电流={1:F2}A, SOC={2:F0}%, SOH={3:F0}%, 温度={4:F1}°C, 单芯={5}串({6}~{7}mV){8}",
+                            model.Voltage, model.Current, model.SOC, model.SOH, model.Temperature, cellCount, cellVoltMin, cellVoltMax, statusTag61);
+                    }
+                    else if (cid2 == "62") // 2.3 获取电池组系统状态告警量信息 (4B / 8 HEX)
+                    {
+                        byte warn1 = 0;
+                        if (model.WarnGlobalOverVolt) warn1 |= (0x80 | 0x20);  // H2 保留: Bit7+Bit5
+                        if (model.WarnGlobalUnderVolt) warn1 |= (0x40 | 0x10); // H2 保留: Bit6+Bit4
+                        if (model.WarnSingleOverVolt) warn1 |= (0x80 | 0x20);  // H2 保留
+                        if (model.WarnSingleUnderVolt) warn1 |= (0x10 | 0x40); // H2 保留
+                        if (model.WarnHighTemp) warn1 |= (0x08 | 0x02);        // Bit3: 单芯高温, Bit1: MOSFET 高温
+                        if (model.WarnLowTemp) warn1 |= 0x04;                  // Bit2: 单芯低温
+                        if (model.WarnVoltDiff) warn1 |= 0x01;                 // Bit0: 单芯电压一致性告警
+
+                        byte warn2 = 0;
+                        if (model.WarnOverCurrent) warn2 |= (0x40 | 0x20);     // Bit6: 充电过流, Bit5: 放电过流
+                        if (model.ProtSystemFault) warn2 |= 0x10;              // Bit4: 内部通信错误
+
+                        byte prot1 = 0;
+                        if (model.ProtOverVolt) prot1 |= (0x80 | 0x20);
+                        if (model.ProtUnderVolt) prot1 |= (0x40 | 0x10);
+                        if (model.ProtHighTemp) prot1 |= (0x08 | 0x02);
+                        if (model.ProtUnderTemp) prot1 |= 0x04;
+
+                        byte prot2 = 0;
+                        if (model.ProtOverCurrent) prot2 |= (0x40 | 0x20);
+                        if (model.ProtSystemFault || model.ProtShortCircuit || model.ProtSoftStart) prot2 |= 0x08;
+
+                        infoData = string.Format("{0:X2}{1:X2}{2:X2}{3:X2}", warn1, warn2, prot1, prot2);
+                        if (model.HasProtection)
+                        {
+                            decodedInfo = string.Format("[PYLON-62H 保护跳闸: {0}] Prot1=0x{1:X2}, Prot2=0x{2:X2}, Warn1=0x{3:X2}, Warn2=0x{4:X2}",
+                                model.GetActiveProtectionsSummary(), prot1, prot2, warn1, warn2);
+                        }
+                        else if (model.HasWarning)
+                        {
+                            decodedInfo = string.Format("[PYLON-62H 告警提示: {0}] Warn1=0x{1:X2}, Warn2=0x{2:X2}",
+                                model.GetActiveWarningsSummary(), warn1, warn2);
+                        }
+                        else
+                        {
+                            decodedInfo = "[PYLON-62H 状态正常] 系统正常 (无告警/无保护)";
+                        }
+                    }
+                    else if (cid2 == "63") // 2.4 获取电池组系统充放电管理交互信息 (Ch.2: 9B / 18 HEX, H3 保留 6KU 无符号正值 MaxDisI)
+                    {
+                        ushort uCvMv = ClampUInt16(model.CVVoltage * 1000.0);
+                        ushort uCutoffMv = ClampUInt16(model.CutoffVoltage * 1000.0);
+                        bool canCharge = model.CanCharge;
+                        ushort uMaxChg = canCharge ? ClampUInt16(model.MaxChargeCurrent * 10.0) : (ushort)0;
+                        bool canDischarge = model.CanDischarge;
+                        ushort uMaxDis = canDischarge ? ClampUInt16(model.MaxDischargeCurrent * 10.0) : (ushort)0;
+
+                        byte statusByte = 0;
+                        if (canCharge) statusByte |= 0x80;
+                        if (canDischarge) statusByte |= 0x40;
+                        if (model.StatusForceCharge) statusByte |= 0x20;
+                        if (model.StatusFullCharge) statusByte |= 0x10;
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append(uCvMv.ToString("X4"));
+                        sb.Append(uCutoffMv.ToString("X4"));
+                        sb.Append(uMaxChg.ToString("X4"));
+                        sb.Append(uMaxDis.ToString("X4"));
+                        sb.Append(statusByte.ToString("X2"));
+
+                        infoData = sb.ToString();
+                        string statusTag63 = "";
+                        if (model.HasProtection) statusTag63 += string.Format(" [保护跳闸: {0}]", model.GetActiveProtectionsSummary());
+                        if (model.HasWarning) statusTag63 += string.Format(" [告警提示: {0}]", model.GetActiveWarningsSummary());
+
+                        decodedInfo = string.Format("[PYLON-63H System Config] 响应充放电控制: CV={0:F2}V, 截止={1:F2}V, 充限={2:F1}A, 放限={3:F1}A, 状态=0x{4:X2}(充使能:{5}, 放使能:{6}){7}",
+                            model.CVVoltage, model.CutoffVoltage, canCharge ? model.MaxChargeCurrent : 0, canDischarge ? model.MaxDischargeCurrent : 0, statusByte,
+                            (statusByte & 0x80) != 0, (statusByte & 0x40) != 0, statusTag63);
+                    }
+                    else if (cid2 == "64" || cid2 == "95") // 2.5 控制电池组系统关机指令 (LENGTH=0000)
+                    {
+                        infoData = "";
+                        decodedInfo = string.Format("[PYLON-{0}H Shutdown] 响应电池组系统关机指令", cid2);
+                    }
+                    // ─────────────────────────────────────────────────────────────
+                    // 2. 单包/模块级通信指令 (Chapter 3: 42H, 44H, 47H, 4FH, 51H, 92H, 93H, 96H)
+                    // ─────────────────────────────────────────────────────────────
+                    else if (cid2 == "92") // 3.4 单包充放电管理交互信息 (10B / 20 HEX, LENGTH=B014)
+                    {
+                        ushort uCvMv = ClampUInt16(model.CVVoltage * 1000.0);
+                        ushort uCutoffMv = ClampUInt16(model.CutoffVoltage * 1000.0);
+                        bool canCharge = model.CanCharge;
+                        ushort uMaxChg = canCharge ? ClampUInt16(model.MaxChargeCurrent * 10.0) : (ushort)0;
+                        bool canDischarge = model.CanDischarge;
+                        short sMaxDis = canDischarge ? (short)(-ClampInt16Positive(model.MaxDischargeCurrent * 10.0)) : (short)0;
+
+                        byte statusByte = 0;
+                        if (canCharge) statusByte |= 0x80;             // Bit7: Charge enable
+                        if (canDischarge) statusByte |= 0x40;          // Bit6: Discharge enable
+                        if (model.StatusForceCharge) statusByte |= 0x20; // Bit5: Force charge 1
+                        // Bit4 = 0 (Force charge 2)
+                        if (model.StatusFullCharge) statusByte |= 0x08;  // Bit3: Full charge request
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append(cmdVal);
+                        sb.Append(uCvMv.ToString("X4"));
+                        sb.Append(uCutoffMv.ToString("X4"));
+                        sb.Append(uMaxChg.ToString("X4"));
+                        sb.Append(((ushort)sMaxDis).ToString("X4"));
+                        sb.Append(statusByte.ToString("X2"));
+
+                        infoData = sb.ToString();
+                        decodedInfo = string.Format("[PYLON-92H Pack Config] 响应单包充放管理: Cmd={0}, CV={1:F2}V, 截止={2:F2}V, 充限={3:F1}A, 放限={4:F1}A, 状态=0x{5:X2}",
+                            cmdVal, model.CVVoltage, model.CutoffVoltage, canCharge ? model.MaxChargeCurrent : 0.0, sMaxDis / 10.0, statusByte);
+                    }
+                    else if (cid2 == "42") // 3.1 获取单包模拟量量化后数据 (V3.6: INFOFLAG + 1mAh + 24b扩展容量, 无尾随SOC)
+                    {
+                        int cellCount = model.GetEffectiveCellCount();
+                        ushort uVoltMv = ClampUInt16(model.Voltage * 1000.0);
+                        short sCurr100Ma = ClampInt16(model.Current * 10.0);
+                        uint remMah = ClampUInt24(model.RemainingCapacity * 1000.0);
+                        uint totMah = ClampUInt24(model.FullCapacity * 1000.0);
+                        bool useExtCap = (remMah > 65535u || totMah > 65535u);
+                        ushort uKelvin = ClampUInt16(model.Temperature * 10.0 + 2731.0);
+                        ushort cycles = (ushort)Math.Max(0, Math.Min(65535, model.CycleCount));
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append("00");                                 // INFOFLAG (1B)
+                        sb.Append(cmdVal);                               // Command Value (1B)
+                        sb.Append(((byte)cellCount).ToString("X2"));     // M: 电池串数 (1B)
+                        for (int i = 0; i < cellCount; i++)
+                        {
+                            ushort maxMv, minMv;
+                            sb.Append(model.GetCellMillivolts(i, cellCount, out maxMv, out minMv).ToString("X4"));
+                        }
+                        sb.Append("04");                                 // N: 4 个温度传感器 (1B)
+                        for (int i = 0; i < 4; i++) sb.Append(uKelvin.ToString("X4"));
+                        sb.Append(((ushort)sCurr100Ma).ToString("X4"));  // 电流 (2B 有符号 0.1A)
+                        sb.Append(uVoltMv.ToString("X4"));               // 总压 (2B 1mV)
+
+                        if (useExtCap)
+                        {
+                            sb.Append("FFFF");                           // RemCap1 (2B)
+                            sb.Append("04");                             // UserDef = 0x04
+                            sb.Append("FFFF");                           // TotCap1 (2B)
+                            sb.Append(cycles.ToString("X4"));            // Cycles (2B)
+                            sb.Append(remMah.ToString("X6"));            // RemCap2 (3B 1mAh)
+                            sb.Append(totMah.ToString("X6"));            // TotCap2 (3B 1mAh)
+                        }
+                        else
+                        {
+                            sb.Append(((ushort)remMah).ToString("X4"));  // RemCap1 (2B 1mAh)
+                            sb.Append("02");                             // UserDef = 0x02
+                            sb.Append(((ushort)totMah).ToString("X4"));  // TotCap1 (2B 1mAh)
+                            sb.Append(cycles.ToString("X4"));            // Cycles (2B)
+                        }
+
+                        infoData = sb.ToString();
+                        decodedInfo = string.Format("[PYLON-42H Pack Info] 应答单包数据: 电压={0:F2}V, 电流={1:F1}A, 容量={2:F1}/{3:F1}Ah, 温度={4:F1}°C ({5}串)",
+                            model.Voltage, model.Current, model.RemainingCapacity, model.FullCapacity, model.Temperature, cellCount);
+                    }
+                    else if (cid2 == "44") // 3.2 获取单包告警信息 (V3.6: DATAFLAG + CmdVal + M + N + Chg/Volt/Dis + Status1..5)
+                    {
+                        int cellCount = model.GetEffectiveCellCount();
+                        byte cellWarnByte = 0;
+                        if (model.WarnSingleOverVolt) cellWarnByte = 0x02;
+                        else if (model.WarnSingleUnderVolt) cellWarnByte = 0x01;
+
+                        byte tempWarnByte = 0;
+                        if (model.WarnHighTemp) tempWarnByte = 0x02;
+                        else if (model.WarnLowTemp) tempWarnByte = 0x01;
+
+                        byte chgCurrAlarm = (byte)((model.WarnOverCurrent && model.Current >= 0) ? 0x02 : 0x00);
+                        byte modVoltAlarm = (byte)(model.WarnGlobalOverVolt ? 0x02 : (model.WarnGlobalUnderVolt ? 0x01 : 0x00));
+                        byte disCurrAlarm = (byte)((model.WarnOverCurrent && model.Current <= 0) ? 0x02 : 0x00);
+
+                        byte status1 = 0;
+                        if (model.ProtUnderVolt) status1 |= 0x80;
+                        if ((model.ProtHighTemp || model.ProtUnderTemp) && model.Current >= 0) status1 |= 0x40;
+                        if ((model.ProtHighTemp || model.ProtUnderTemp) && model.Current <= 0) status1 |= 0x20;
+                        if (model.ProtOverCurrent && model.Current <= 0) status1 |= 0x10;
+                        if (model.ProtOverCurrent && model.Current >= 0) status1 |= 0x04;
+                        if (model.ProtUnderVolt) status1 |= 0x02;
+                        if (model.ProtOverVolt) status1 |= 0x01;
+
+                        byte status2 = 0x08;
+                        if (model.CanDischarge) status2 |= 0x04;
+                        if (model.CanCharge) status2 |= 0x02;
+
+                        byte status3 = 0;
+                        if (model.Current > 0.1) status3 |= 0x80;
+                        if (model.Current < -0.1) status3 |= 0x40;
+                        if (model.StatusFullCharge || model.SOC >= 100.0) status3 |= 0x08;
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append("00");                             // DATAFLAG (1B)
+                        sb.Append(cmdVal);                           // Command Value (1B)
+                        sb.Append(((byte)cellCount).ToString("X2")); // M
+                        for (int i = 0; i < cellCount; i++) sb.Append(cellWarnByte.ToString("X2"));
+                        sb.Append("04");                             // N
+                        for (int i = 0; i < 4; i++) sb.Append(tempWarnByte.ToString("X2"));
+                        sb.Append(chgCurrAlarm.ToString("X2"));
+                        sb.Append(modVoltAlarm.ToString("X2"));
+                        sb.Append(disCurrAlarm.ToString("X2"));
+                        sb.Append(status1.ToString("X2"));
+                        sb.Append(status2.ToString("X2"));
+                        sb.Append(status3.ToString("X2"));
+                        sb.Append("0000");                           // Status4=0x00, Status5=0x00
+
+                        infoData = sb.ToString();
+                        if (status1 != 0)
+                        {
+                            decodedInfo = string.Format("[PYLON-44H 保护跳闸] 单包保护触发: Status1=0x{0:X2}, Status2=0x{1:X2}", status1, status2);
+                        }
+                        else if (cellWarnByte != 0 || tempWarnByte != 0 || chgCurrAlarm != 0 || modVoltAlarm != 0 || disCurrAlarm != 0)
+                        {
+                            decodedInfo = string.Format("[PYLON-44H 告警提示] 单包告警触发 (V:{0:X2}, T:{1:X2}, I+:{2:X2}, I-:{3:X2}, Total:{4:X2})",
+                                cellWarnByte, tempWarnByte, chgCurrAlarm, disCurrAlarm, modVoltAlarm);
+                        }
+                        else
+                        {
+                            decodedInfo = "[PYLON-44H 状态正常] 单包正常 (无告警/无保护)";
+                        }
+                    }
+                    else if (cid2 == "47") // 3.3 获取单包系统参数 (INFOFLAG + 12×2B = 25B / 50 HEX, LENGTH=B032)
+                    {
+                        ushort cellOvMv = 3650;
+                        ushort cellUvAlarmMv = 3050;
+                        ushort cellUvProtMv = 2500;
+                        ushort chgHtKelvin = (ushort)(550 + 2731);
+                        ushort chgLtKelvin = (ushort)(0 + 2731);
+                        short sMaxChg100Ma = model.CanCharge ? ClampInt16Positive(model.MaxChargeCurrent * 10.0) : (short)0;
+                        ushort batOvMv = ClampUInt16((model.CVVoltage + 1.0) * 1000.0);
+                        ushort batUvAlarmMv = ClampUInt16((model.CutoffVoltage + 1.0) * 1000.0);
+                        ushort batUvProtMv = ClampUInt16(model.CutoffVoltage * 1000.0);
+                        ushort disHtKelvin = (ushort)(600 + 2731);
+                        ushort disLtKelvin = (ushort)(-100 + 2731);
+                        short sMaxDis100Ma = model.CanDischarge ? (short)(-ClampInt16Positive(model.MaxDischargeCurrent * 10.0)) : (short)0;
+
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append("00"); // INFOFLAG
+                        sb.Append(cellOvMv.ToString("X4"));
+                        sb.Append(cellUvAlarmMv.ToString("X4"));
+                        sb.Append(cellUvProtMv.ToString("X4"));
+                        sb.Append(chgHtKelvin.ToString("X4"));
+                        sb.Append(chgLtKelvin.ToString("X4"));
+                        sb.Append(((ushort)sMaxChg100Ma).ToString("X4"));
+                        sb.Append(batOvMv.ToString("X4"));
+                        sb.Append(batUvAlarmMv.ToString("X4"));
+                        sb.Append(batUvProtMv.ToString("X4"));
+                        sb.Append(disHtKelvin.ToString("X4"));
+                        sb.Append(disLtKelvin.ToString("X4"));
+                        sb.Append(((ushort)sMaxDis100Ma).ToString("X4"));
+
+                        infoData = sb.ToString();
+                        decodedInfo = string.Format("[PYLON-47H Pack Config] 响应单包参数: CV={0:F2}V, 限流={1:F1}/{2:F1}A",
+                            model.CVVoltage, sMaxChg100Ma / 10.0, sMaxDis100Ma / 10.0);
+                    }
+                    else if (cid2 == "4F") // 获取通信协议版本 (V3.6 p.12: LENGTH=0000)
+                    {
+                        infoData = "";
+                        decodedInfo = "[PYLON-4FH Protocol] 响应协议版本号请求 (RTN=00, VER=2.0)";
+                    }
+                    else if (cid2 == "51") // 获取厂商信息 (BatName 10B + SwVer 2B + MfgName 20B = 32B / 64 HEX, LENGTH=C040)
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        AppendFixedAsciiHex(sb, "Force_L", 10);
+                        sb.Append("0100");
+                        AppendFixedAsciiHex(sb, "Pylon", 20);
+                        infoData = sb.ToString();
+                        decodedInfo = "[PYLON-51H Mfg] 响应厂商信息: Force_L / Pylon, V1.0";
+                    }
+                    else if (cid2 == "93") // 获取序列号 (cmdVal 1B + SN 16B = 17B / 34 HEX)
+                    {
+                        StringBuilder sb = new StringBuilder();
+                        sb.Append(cmdVal);
+                        AppendFixedAsciiHex(sb, "PYLON20260817001", 16);
+                        infoData = sb.ToString();
+                        decodedInfo = "[PYLON-93H SN] 响应电池序列号: PYLON20260817001";
+                    }
+                    else if (cid2 == "96") // 获取固件版本号 (cmdVal 1B + MfgVer 2B + MainlineVer 3B = 6B / 12 HEX, LENGTH=400C)
+                    {
+                        infoData = cmdVal + "0100000100";
+                        decodedInfo = "[PYLON-96H Firmware] 响应固件版本号: Mfg=V1.0, Mainline=000100";
                     }
                     else
                     {
-                        decodedInfo = "[PYLON-62H 状态正常] 系统正常 (无告警/无保护)";
+                        rtnCode = "04"; // CID2 invalid
+                        infoData = "";
+                        decodedInfo = string.Format("[PYLON] 异常应答 ADR:{0}, 未知指令 CID2={1} -> RTN=04", adrStr, cid2);
                     }
-                }
-                else if (cid2 == "63" || cid2 == "92") // 2.4 获取电池组系统充放电管理交互信息 (Page 19-20, 5项, 9字节 / 18 HEX字符)
-                {
-                    // 1. 充电电压建议上限 (mV, Accuracy 3)
-                    ushort uCvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CVVoltage * 1000)));
-                    // 2. 放电电压建议下限 (mV, Accuracy 3, 支持 6KU/3KU 标准对齐)
-                    ushort uCutoffMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CutoffVoltage * 1000)));
-                    // 3. 最大充电电流 (0.1A / 100mA, PDF p.19 Accuracy 1, 与 3KU/6KU 一致: 当禁止充电或处于任何保护时强制输出 0A)
-                    bool canCharge = model.CanCharge;
-                    ushort uMaxChg = (ushort)(canCharge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 10))) : 0);
-                    // 4. 最大放电电流 (0.1A / 100mA, PDF p.19 Accuracy 1, 与 6KU 一致: 当禁止放电或处于任何保护时强制输出 0A)
-                    bool canDischarge = model.CanDischarge;
-                    ushort uMaxDis = (ushort)(canDischarge ? Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 10))) : 0);
-
-                    // 5. 充放电状态字 (1 字节):
-                    // Bit 7: Charge enable (1: yes; 0: request stop charge)
-                    // Bit 6: Discharge enable (1: yes; 0: request stop discharge)
-                    // Bit 5: 强充，立即充电/charge immediately (1: yes; 0: normal)
-                    // Bit 4: 满充请求/full charge request (1: yes; 0: normal)
-                    byte statusByte = 0;
-                    if (canCharge)
-                        statusByte |= 0x80; // 允许充电 (Bit 7 = 1)
-                    if (canDischarge)
-                        statusByte |= 0x40; // 允许放电 (Bit 6 = 1)
-                    if (model.StatusForceCharge)
-                        statusByte |= 0x20; // 强制充电 (Bit 5 = 1)
-                    if (model.StatusFullCharge)
-                        statusByte |= 0x10; // 满充请求 (Bit 4 = 1)
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append(uCvMv.ToString("X4"));
-                    sb.Append(uCutoffMv.ToString("X4"));
-                    sb.Append(uMaxChg.ToString("X4"));
-                    sb.Append(uMaxDis.ToString("X4"));
-                    sb.Append(statusByte.ToString("X2"));
-
-                    infoData = sb.ToString();
-                    string statusTag63 = "";
-                    if (model.HasProtection) statusTag63 += string.Format(" [保护跳闸: {0}]", model.GetActiveProtectionsSummary());
-                    if (model.HasWarning) statusTag63 += string.Format(" [告警提示: {0}]", model.GetActiveWarningsSummary());
-
-                    decodedInfo = string.Format("[PYLON-63H System Config] 响应充放电控制: CV={0:F2}V, 截止={1:F2}V, 充限={2:F1}A, 放限={3:F1}A, 状态=0x{4:X2}(充使能:{5}, 放使能:{6}){7}",
-                        model.CVVoltage, model.CutoffVoltage, canCharge ? model.MaxChargeCurrent : 0, canDischarge ? model.MaxDischargeCurrent : 0, statusByte,
-                        (statusByte & 0x80) != 0, (statusByte & 0x40) != 0, statusTag63);
-                }
-
-                else if (cid2 == "64" || cid2 == "95") // 2.5 控制电池组系统关机指令
-                {
-                    infoData = "00";
-                    decodedInfo = "[PYLON-64H Shutdown] 响应电池组系统关机指令";
-                }
-                // ─────────────────────────────────────────────────────────────
-                // 2. 单包/模块级通信指令 (42H, 44H, 47H, 4FH, 51H, 93H, 94H, 96H)
-                // ─────────────────────────────────────────────────────────────
-                else if (cid2 == "42") // 获取模拟量量化后数据 (定点数)
-                {
-                    int cellCount = model.GetEffectiveCellCount();
-                    ushort uVoltMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.Voltage * 1000)));
-                    short sCurr100Ma = (short)Math.Max(-32768, Math.Min(32767, Math.Round(model.Current * 10)));
-                    // 容量单位: 10mAh (0.01Ah), 如 100.0Ah -> 10000 = 0x2710
-                    ushort uRemCap10Mah = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.RemainingCapacity * 100)));
-                    ushort uFullCap10Mah = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.FullCapacity * 100)));
-                    ushort uKelvin = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.Temperature * 10 + 2731)));
-                    byte uSoc = (byte)Math.Max(0, Math.Min(100, Math.Round(model.SOC)));
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append("01"); // Command Value / Pack 1
-                    sb.Append(cellCount.ToString("X2")); // 电池串数
-                    for (int i = 0; i < cellCount; i++)
-                    {
-                        ushort maxMv, minMv;
-                        sb.Append(model.GetCellMillivolts(i, cellCount, out maxMv, out minMv).ToString("X4")); // 各串电芯电压 (mV)
-                    }
-                    sb.Append("04"); // 4 个温度传感器
-                    for (int i = 0; i < 4; i++) sb.Append(uKelvin.ToString("X4")); // 温度 (0.1K)
-                    sb.Append(((ushort)sCurr100Ma).ToString("X4")); // 电流 (0.1A, 有符号)
-                    sb.Append(uVoltMv.ToString("X4"));              // 总压 (mV)
-                    sb.Append(uRemCap10Mah.ToString("X4"));         // 剩余容量 (10mAh)
-                    sb.Append("02");                                // P - 预留/已定义
-                    sb.Append(uFullCap10Mah.ToString("X4"));        // 满充总容量 (10mAh)
-                    sb.Append(((ushort)Math.Max(0, Math.Min(65535, model.CycleCount))).ToString("X4")); // 循环次数
-                    sb.Append(uSoc.ToString("X2"));                 // 电池 SOC (%)
-
-                    infoData = sb.ToString();
-                    decodedInfo = string.Format("[PYLON-42H Pack Info] 应答单包数据: 电压={0:F2}V, 电流={1:F1}A, SOC={2:F0}%, 容量={3:F1}/{4:F1}Ah, 温度={5:F1}°C ({6}串)",
-                        model.Voltage, model.Current, model.SOC, model.RemainingCapacity, model.FullCapacity, model.Temperature, cellCount);
-                }
-                else if (cid2 == "44") // 获取单包告警信息
-                {
-                    int cellCount = model.GetEffectiveCellCount();
-                    byte cellWarnByte = 0;
-                    if (model.WarnSingleOverVolt) cellWarnByte = 0x02; // 上限告警
-                    else if (model.WarnSingleUnderVolt) cellWarnByte = 0x01; // 下限告警
-
-                    byte tempWarnByte = 0;
-                    if (model.WarnHighTemp) tempWarnByte = 0x02;
-                    else if (model.WarnLowTemp) tempWarnByte = 0x01;
-
-                    byte currWarnByte = 0;
-                    if (model.WarnOverCurrent) currWarnByte = (byte)(model.Current >= 0 ? 0x01 : 0x02);
-
-                    byte voltWarnByte = 0;
-                    if (model.WarnGlobalOverVolt) voltWarnByte = 0x02;
-                    else if (model.WarnGlobalUnderVolt) voltWarnByte = 0x01;
-
-                    byte prot1 = 0;
-                    if (model.ProtOverVolt) prot1 |= 0x80;
-                    if (model.ProtUnderVolt) prot1 |= 0x40;
-                    if (model.ProtOverCurrent) prot1 |= 0x20;
-                    if (model.ProtHighTemp) prot1 |= 0x08;
-                    if (model.ProtUnderTemp) prot1 |= 0x04;
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append("01"); // Pack 1
-                    sb.Append(cellCount.ToString("X2"));
-                    for (int i = 0; i < cellCount; i++) sb.Append(cellWarnByte.ToString("X2"));
-                    sb.Append("04");
-                    for (int i = 0; i < 4; i++) sb.Append(tempWarnByte.ToString("X2"));
-                    sb.Append(currWarnByte.ToString("X2"));
-                    sb.Append(voltWarnByte.ToString("X2"));
-                    sb.Append(prot1.ToString("X2"));
-                    sb.Append("00000000"); // 预留保护状态位
-
-                    infoData = sb.ToString();
-                    if (prot1 != 0)
-                    {
-                        decodedInfo = string.Format("[PYLON-44H 保护跳闸] 单包保护触发: Prot=0x{0:X2}", prot1);
-                    }
-                    else if (cellWarnByte != 0 || tempWarnByte != 0 || currWarnByte != 0 || voltWarnByte != 0)
-                    {
-                        decodedInfo = string.Format("[PYLON-44H 告警提示] 单包告警触发 (V:{0:X2}, T:{1:X2}, I:{2:X2}, Total:{3:X2})",
-                            cellWarnByte, tempWarnByte, currWarnByte, voltWarnByte);
-                    }
-                    else
-                    {
-                        decodedInfo = "[PYLON-44H 状态正常] 单包正常 (无告警/无保护)";
-                    }
-                }
-                else if (cid2 == "47") // 获取单包系统参数
-                {
-                    ushort cellOvMv = 3650;
-                    ushort cellUvMv = 2800;
-                    ushort cellCutoffMv = 2500;
-                    ushort chgHtKelvin = (ushort)(550 + 2731);
-                    ushort chgLtKelvin = (ushort)(0 + 2731);
-                    ushort maxChg100Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 10)));
-                    ushort batOvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round((model.CVVoltage + 1.0) * 1000)));
-                    ushort batUvMv = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CutoffVoltage * 1000)));
-                    ushort disHtKelvin = (ushort)(600 + 2731);
-                    ushort disLtKelvin = (ushort)(-100 + 2731);
-                    ushort maxDis100Ma = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent * 10)));
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.Append(cellOvMv.ToString("X4"));
-                    sb.Append(cellUvMv.ToString("X4"));
-                    sb.Append(cellCutoffMv.ToString("X4"));
-                    sb.Append(chgHtKelvin.ToString("X4"));
-                    sb.Append(chgLtKelvin.ToString("X4"));
-                    sb.Append(maxChg100Ma.ToString("X4"));
-                    sb.Append(batOvMv.ToString("X4"));
-                    sb.Append(batUvMv.ToString("X4"));
-                    sb.Append(disHtKelvin.ToString("X4"));
-                    sb.Append(disLtKelvin.ToString("X4"));
-                    sb.Append(maxDis100Ma.ToString("X4"));
-
-                    infoData = sb.ToString();
-                    decodedInfo = string.Format("[PYLON-47H Pack Config] 响应单包参数: CV={0:F2}V, 限流={1:F1}A", model.CVVoltage, model.MaxChargeCurrent);
-                }
-                else if (cid2 == "4F") // 获取通信协议版本
-                {
-                    infoData = "0200"; // V2.0
-                    decodedInfo = "[PYLON-4FH Protocol] 响应协议版本号: V2.0";
-                }
-                else if (cid2 == "51") // 获取厂商信息
-                {
-                    string mfg = "Pylon               ";
-                    StringBuilder sb = new StringBuilder();
-                    foreach (char c in mfg) sb.Append(((byte)c).ToString("X2"));
-                    infoData = sb.ToString();
-                    decodedInfo = "[PYLON-51H Mfg] 响应厂商信息: Pylon";
-                }
-                else if (cid2 == "93") // 获取序列号
-                {
-                    string sn = "PYLON20260817001";
-                    StringBuilder sb = new StringBuilder();
-                    foreach (char c in sn) sb.Append(((byte)c).ToString("X2"));
-                    infoData = sb.ToString();
-                    decodedInfo = "[PYLON-93H SN] 响应电池序列号: PYLON20260817001";
-                }
-                else if (cid2 == "96") // 获取软件版本
-                {
-                    infoData = "0100";
-                    decodedInfo = "[PYLON-96H Firmware] 响应固件版本号: V1.0";
-                }
-                else
-                {
-                    infoData = "00";
-                    decodedInfo = string.Format("[PYLON-通用] 响应指令 CID2={0}", cid2);
                 }
             }
 
@@ -2294,13 +2481,20 @@ namespace BMS_Protocol_Simulator
                 return false;
             }
 
-            // 情况 A: 读产品信息 (功能码 0x11, 4 字节查询帧 [ID, 0x11, CRCH, CRCL])
-            if (cmd == 0x11 && rxLength == 4)
+            if (!replyAllIds && id != specificId)
             {
-                if (!replyAllIds && id != specificId)
+                decodedInfo = string.Format("收到对 ID:{0:X2} 的查询 (已按单包规则忽略)", id);
+                return false;
+            }
+
+            // 情况 A: 读产品信息 (功能码 0x11, 4 字节查询帧 [ID, 0x11, CRCH, CRCL])
+            if (cmd == 0x11)
+            {
+                if (rxLength != 4)
                 {
-                    decodedInfo = string.Format("收到对 ID:{0:X2} 的读产品信息查询 (已按单包规则忽略)", id);
-                    return false;
+                    txResponse = BuildExceptionFrame(id, cmd, 0x03);
+                    decodedInfo = string.Format("[SHENGYANG] 异常应答 ID:{0:X2} 读产品信息 (0x11) 帧长={1} -> 错误码:0x03 (非法数据操作)", id, rxLength);
+                    return true;
                 }
 
                 int cellCount;
@@ -2341,18 +2535,26 @@ namespace BMS_Protocol_Simulator
             }
 
             // 情况 B: 读输入寄存器 (功能码 0x04, 8 字节查询帧 [ID, 0x04, AddrH, AddrL, CntH, CntL, CRCH, CRCL])
-            if (cmd == 0x04 && rxLength == 8)
+            if (cmd == 0x04)
             {
-                if (!replyAllIds && id != specificId)
+                if (rxLength != 8)
                 {
-                    decodedInfo = string.Format("收到对 ID:{0:X2} 的查询 (已按单包规则忽略)", id);
-                    return false;
+                    txResponse = BuildExceptionFrame(id, cmd, 0x03);
+                    decodedInfo = string.Format("[SHENGYANG] 异常应答 ID:{0:X2} 读输入寄存器 (0x04) 帧长={1} -> 错误码:0x03 (非法数据操作)", id, rxLength);
+                    return true;
                 }
 
                 ushort regStart = (ushort)((rxBuffer[2] << 8) | rxBuffer[3]);
                 ushort regCount = (ushort)((rxBuffer[4] << 8) | rxBuffer[5]);
 
-                if (regCount == 0 || regStart < 0x1000 || (regStart + regCount - 1) > 0x1016)
+                if (regCount == 0 || regCount > 125)
+                {
+                    txResponse = BuildExceptionFrame(id, cmd, 0x03);
+                    decodedInfo = string.Format("[SHENGYANG] 异常应答 ID:{0:X2} 读 0x{1:X4} (数量:{2}) -> 错误码:0x03 (非法数据数量)", id, regStart, regCount);
+                    return true;
+                }
+
+                if (regStart < 0x1000 || (regStart + regCount - 1) > 0x1016)
                 {
                     txResponse = BuildExceptionFrame(id, cmd, 0x02);
                     decodedInfo = string.Format("[SHENGYANG] 异常应答 ID:{0:X2} 读 0x{1:X4} (数量:{2}) -> 错误码:0x02 (非法寄存器地址)", id, regStart, regCount);
@@ -2392,12 +2594,6 @@ namespace BMS_Protocol_Simulator
             }
 
             // 情况 C: 其它功能码 (当 LibModbusHandler 激活且收到合法 CRC 帧时，返回 0x01 非法功能码异常)
-            if (!replyAllIds && id != specificId)
-            {
-                decodedInfo = string.Format("收到对 ID:{0:X2} 的查询 (已按单包规则忽略)", id);
-                return false;
-            }
-
             txResponse = BuildExceptionFrame(id, cmd, 0x01);
             decodedInfo = string.Format("[SHENGYANG] 异常应答 ID:{0:X2} 功能码 0x{1:X2} -> 错误码:0x01 (非法功能码)", id, cmd);
             return true;
@@ -2415,24 +2611,40 @@ namespace BMS_Protocol_Simulator
             return resp;
         }
 
+        private static ushort ClampUnsignedPhysical(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded <= 0.0) return 0;
+            if (rounded >= 65534.0) return 65534;
+            return (ushort)rounded;
+        }
+
+        private static ushort ClampSignedTemp01C(double tempCelsius)
+        {
+            double rounded = Math.Round(tempCelsius * 10.0);
+            if (rounded < -400.0) rounded = -400.0;
+            if (rounded > 1200.0) rounded = 1200.0;
+            return unchecked((ushort)((short)(int)rounded));
+        }
+
         private ushort GetLibModbusRegisterValue(ushort regAddress, BmsDataModel model)
         {
             switch (regAddress)
             {
-                case 0x1000: // 电压 (10mV)
-                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.Voltage * 100)));
+                case 0x1000: // 电压 (10mV, 上限 65534 防撞 0xFFFF 无效哨兵)
+                    return ClampUnsignedPhysical(model.Voltage * 100.0);
 
                 case 0x1001: // 电流 (10mA, 有符号强钳位防溢出)
                     return (ushort)((short)Math.Max(-32768, Math.Min(32767, (int)Math.Round(model.Current * 100))));
 
                 case 0x1002: // 剩余容量 (10mAh)
-                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.RemainingCapacity * 100)));
+                    return ClampUnsignedPhysical(model.RemainingCapacity * 100.0);
 
-                case 0x1003: // 电芯平均温度 (0.1°C, 有符号)
-                    return (ushort)((short)Math.Round(model.Temperature * 10));
+                case 0x1003: // 电芯平均温度 (0.1°C, 有符号, 钳位 -40.0~120.0°C)
+                    return ClampSignedTemp01C(model.Temperature);
 
                 case 0x1004: // 环境温度 (0.1°C, Environment temperature, 有符号)
-                    return (ushort)((short)Math.Round(model.Temperature * 10));
+                    return ClampSignedTemp01C(model.Temperature);
 
                 case 0x1005: // 告警标志 (Byte0=LSB, Byte1=MSB)
                     {
@@ -2484,20 +2696,20 @@ namespace BMS_Protocol_Simulator
                     return (ushort)Math.Max(0, Math.Min(1000, (int)Math.Round(model.SOH * 10)));
 
                 case 0x100A: // 满充容量 (10mAh)
-                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.FullCapacity * 100)));
+                    return ClampUnsignedPhysical(model.FullCapacity * 100.0);
 
                 case 0x100B: // 循环次数 (Cycle Count)
-                    return (ushort)Math.Max(0, Math.Min(65535, model.CycleCount));
+                    return (ushort)Math.Max(0, Math.Min(65534, model.CycleCount));
 
                 case 0x100C: // 最大充电电流 (10mA)
-                    return model.CanCharge ? (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.MaxChargeCurrent * 100))) : (ushort)0;
+                    return model.CanCharge ? ClampUnsignedPhysical(model.MaxChargeCurrent * 100.0) : (ushort)0;
 
                 case 0x100D: // 最高单体电压 (mV)
                     {
                         int nCells = model.GetEffectiveCellCount();
                         ushort maxMv, minMv;
                         model.GetCellMillivolts(0, nCells, out maxMv, out minMv);
-                        return maxMv;
+                        return Math.Min((ushort)65534, maxMv);
                     }
 
                 case 0x100E: // 最低单体电压 (mV)
@@ -2505,29 +2717,29 @@ namespace BMS_Protocol_Simulator
                         int nCells = model.GetEffectiveCellCount();
                         ushort maxMv, minMv;
                         model.GetCellMillivolts(1, nCells, out maxMv, out minMv);
-                        return minMv;
+                        return Math.Min((ushort)65534, minMv);
                     }
 
                 case 0x100F: // 保留
                     return 0x0000;
 
                 case 0x1010: // 最高单体温度 (0.1°C, 常态无偏置，高温告警时 +2.0°C)
-                    return (ushort)((short)Math.Round((model.Temperature + (model.WarnHighTemp ? 2.0 : 0.0)) * 10));
+                    return ClampSignedTemp01C(model.Temperature + (model.WarnHighTemp ? 2.0 : 0.0));
 
                 case 0x1011: // 最低单体温度 (0.1°C, 常态无偏置，低温告警时 -2.0°C)
-                    return (ushort)((short)Math.Round((model.Temperature - (model.WarnLowTemp ? 2.0 : 0.0)) * 10));
+                    return ClampSignedTemp01C(model.Temperature - (model.WarnLowTemp ? 2.0 : 0.0));
 
                 case 0x1012: // FET 温度 (0.1°C, FET temperature)
-                    return (ushort)((short)Math.Round(model.Temperature * 10));
+                    return ClampSignedTemp01C(model.Temperature);
 
                 case 0x1013: // 预留
                     return 0x0000;
 
                 case 0x1014: // 建议恒压充电电压 CV (10mV)
-                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.CVVoltage * 100)));
+                    return ClampUnsignedPhysical(model.CVVoltage * 100.0);
 
                 case 0x1015: // 设计容量 (10mAh)
-                    return (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(model.FullCapacity * 100)));
+                    return ClampUnsignedPhysical(model.FullCapacity * 100.0);
 
                 case 0x1016: // 预留
                     return 0x0000;
@@ -2703,6 +2915,27 @@ namespace BMS_Protocol_Simulator
         private bool _heatingEnabled = false;
         private bool _softLockChgMos = false;
         private bool _softLockDisMos = false;
+        private bool _softLockPreDisMos = false;
+        private ushort _funcConfigBits = 0x0000;
+        private ushort _ntcConfigMask = 0x0003;
+
+        private bool ShouldUseUnit100mA(BmsDataModel model)
+        {
+            return (Math.Abs(model.Current) > 327.67) ||
+                   (model.RemainingCapacity > 655.35) ||
+                   (model.FullCapacity > 655.35) ||
+                   (model.MaxChargeCurrent > 327.67) ||
+                   (model.MaxDischargeCurrent > 327.67) ||
+                   ((_funcConfigBits & 0x1000) != 0);
+        }
+
+        private static ushort ClampUInt16(double val)
+        {
+            double rounded = Math.Round(val);
+            if (rounded <= 0.0) return 0;
+            if (rounded >= 65535.0) return ushort.MaxValue;
+            return (ushort)rounded;
+        }
 
         public bool InFactoryMode
         {
@@ -2749,11 +2982,11 @@ namespace BMS_Protocol_Simulator
                         // 0x03: 读基本信息与状态 (36 字节)
                         byte[] data = new byte[36];
 
-                        bool useUnit100mA = (Math.Abs(model.Current) > 327.67) || (model.RemainingCapacity > 655.35) || (model.FullCapacity > 655.35);
+                        bool useUnit100mA = ShouldUseUnit100mA(model);
                         double unitScale = useUnit100mA ? 10.0 : 100.0;
 
                         // Bytes 0..1: 总电压 (10mV)
-                        ushort uVolt = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.Voltage * 100.0)));
+                        ushort uVolt = ClampUInt16(model.Voltage * 100.0);
                         data[0] = (byte)(uVolt >> 8);
                         data[1] = (byte)(uVolt & 0xFF);
 
@@ -2763,12 +2996,12 @@ namespace BMS_Protocol_Simulator
                         data[3] = (byte)((ushort)sCurr & 0xFF);
 
                         // Bytes 4..5: 剩余容量 (Bit7=0: 10mAh; Bit7=1: 100mAh)
-                        ushort uRemCap = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.RemainingCapacity * unitScale)));
+                        ushort uRemCap = ClampUInt16(model.RemainingCapacity * unitScale);
                         data[4] = (byte)(uRemCap >> 8);
                         data[5] = (byte)(uRemCap & 0xFF);
 
                         // Bytes 6..7: 满充容量 (Bit7=0: 10mAh; Bit7=1: 100mAh)
-                        ushort uFullCap = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.FullCapacity * unitScale)));
+                        ushort uFullCap = ClampUInt16(model.FullCapacity * unitScale);
                         data[6] = (byte)(uFullCap >> 8);
                         data[7] = (byte)(uFullCap & 0xFF);
 
@@ -2804,7 +3037,7 @@ namespace BMS_Protocol_Simulator
                         }
                         if (model.ProtShortCircuit) prot |= 0x0400;
                         if (model.ProtSystemFault) prot |= 0x0800;
-                        if (model.ProtSoftStart || (_softLockChgMos && _softLockDisMos)) prot |= 0x1000;
+                        if (model.ProtSoftStart || _softLockChgMos || _softLockDisMos) prot |= 0x1000;
                         data[16] = (byte)(prot >> 8);
                         data[17] = (byte)(prot & 0xFF);
 
@@ -2935,15 +3168,16 @@ namespace BMS_Protocol_Simulator
                     }
                     else if (cmd == 0xF6)
                     {
-                        // 0xF6: 读电芯内阻 (15串, 0.1mΩ, 0x0005 = 0.5mΩ)
-                        byte[] data = new byte[30];
-                        for (int i = 0; i < 15; i++)
+                        // 0xF6: 读电芯内阻 (按有效串数动态分配, 0.1mΩ, 0x0005 = 0.5mΩ)
+                        int cellCount = model.GetEffectiveCellCount();
+                        byte[] data = new byte[cellCount * 2];
+                        for (int i = 0; i < cellCount; i++)
                         {
                             data[i * 2] = 0x00;
                             data[i * 2 + 1] = 0x05;
                         }
                         txResponse = JbdChecksum.BuildResponse(0xF6, 0x00, data, callbackId);
-                        decodedInfo = "[JBD V12] 响应 0xF6 电池内阻 (15串 0.5mΩ)";
+                        decodedInfo = string.Format("[JBD V12] 响应 0xF6 电池内阻 ({0}串 0.5mΩ)", cellCount);
                         return true;
                     }
                     else if (cmd == 0x00)
@@ -3020,29 +3254,39 @@ namespace BMS_Protocol_Simulator
                         respData[1] = paramAddrLo;
                         respData[2] = regCount;
                         int effCells = model.GetEffectiveCellCount();
+                        bool useUnit100mA = ShouldUseUnit100mA(model);
+                        double capCurrScale = useUnit100mA ? 10.0 : 100.0;
+
                         for (int k = 0; k < regCount; k++)
                         {
                             ushort pIdx = (ushort)(paramAddr + k);
                             ushort val = 0;
                             switch (pIdx)
                             {
-                                case 0: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.FullCapacity * 100.0))); break;
-                                case 1: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.RemainingCapacity * 100.0))); break;
-                                case 2: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round((model.CVVoltage / effCells) * 1000.0))); break;
-                                case 3: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round((model.CutoffVoltage / effCells) * 1000.0))); break;
+                                case 0: val = ClampUInt16(model.FullCapacity * capCurrScale); break;
+                                case 1: val = ClampUInt16(model.RemainingCapacity * capCurrScale); break;
+                                case 2: val = ClampUInt16((model.CVVoltage / effCells) * 1000.0); break;
+                                case 3: val = ClampUInt16((model.CutoffVoltage / effCells) * 1000.0); break;
                                 case 7: val = (ushort)Math.Max(0, Math.Min(65535, model.CycleCount)); break;
-                                case 16: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CVVoltage * 100.0))); break;
-                                case 18: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CutoffVoltage * 100.0))); break;
-                                case 24: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent * 100.0))); break;
+                                case 16: val = ClampUInt16(model.CVVoltage * 100.0); break;
+                                case 18: val = ClampUInt16(model.CutoffVoltage * 100.0); break;
+                                case 24: val = ClampUInt16(model.MaxChargeCurrent * capCurrScale); break;
                                 case 25:
-                                    int disRaw = (int)Math.Round(model.MaxDischargeCurrent * 100.0);
-                                    val = (ushort)(0x10000 - (disRaw & 0xFFFF));
+                                    int disRaw = (int)Math.Max(0, Math.Min(32768, Math.Round(model.MaxDischargeCurrent * capCurrScale)));
+                                    val = unchecked((ushort)((short)(-disRaw)));
                                     break;
+                                case 29:
+                                    ushort p29 = (ushort)(_funcConfigBits & ~0x1000);
+                                    if (useUnit100mA) p29 |= 0x1000;
+                                    val = p29;
+                                    break;
+                                case 30: val = _ntcConfigMask; break;
                                 case 31: val = (ushort)effCells; break;
-                                case 114: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.Voltage * 10.0))); break;
-                                case 117: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.CVVoltage * 10.0))); break;
-                                case 118: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxDischargeCurrent))); break;
-                                case 119: val = (ushort)Math.Max(0, Math.Min(65535, Math.Round(model.MaxChargeCurrent))); break;
+                                case 112: val = ClampUInt16(model.FullCapacity * capCurrScale); break;
+                                case 114: val = ClampUInt16(model.Voltage * 10.0); break;
+                                case 117: val = ClampUInt16(model.CVVoltage * 10.0); break;
+                                case 118: val = ClampUInt16(model.MaxDischargeCurrent); break;
+                                case 119: val = ClampUInt16(model.MaxChargeCurrent); break;
                                 default: val = 0; break;
                             }
                             respData[3 + k * 2] = (byte)(val >> 8);
@@ -3064,38 +3308,55 @@ namespace BMS_Protocol_Simulator
                 {
                     if (cmd == 0xFB)
                     {
-                        // 0xFB: 控制 MOS 开关
-                        if (reqDataLen >= 2)
+                        // 0xFB: 控制 MOS 开关 (PDF p.10-11: YY=00放, 01充, 03预放, 0A全; XX=00开, 01关)
+                        if (reqDataLen != 2)
                         {
-                            byte yy = rxBuffer[4];
-                            byte xx = rxBuffer[5];
-                            if (yy == 0x0A)
-                            {
-                                bool en = (xx == 0x00);
-                                model.StatusChargeEnable = en;
-                                model.StatusDischargeEnable = en;
-                                _softLockChgMos = !en;
-                                _softLockDisMos = !en;
-                            }
-                            else if (yy == 0x01)
-                            {
-                                bool en = (xx == 0x00);
-                                model.StatusChargeEnable = en;
-                                _softLockChgMos = !en;
-                            }
-                            else if (yy == 0x00)
-                            {
-                                bool chgEn = (xx & 0x01) == 0;
-                                bool disEn = (xx & 0x02) == 0;
-                                model.StatusChargeEnable = chgEn;
-                                model.StatusDischargeEnable = disEn;
-                                _softLockChgMos = !chgEn;
-                                _softLockDisMos = !disEn;
-                            }
+                            txResponse = JbdChecksum.BuildResponse(0xFB, 0x81, new byte[0], callbackId);
+                            decodedInfo = string.Format("[JBD V12] 控制MOS错误 (0x81): 非法载荷长度 {0}", reqDataLen);
+                            return true;
                         }
+
+                        byte yy = rxBuffer[4];
+                        byte xx = rxBuffer[5];
+                        if (xx != 0x00 && xx != 0x01)
+                        {
+                            txResponse = JbdChecksum.BuildResponse(0xFB, 0x81, new byte[0], callbackId);
+                            decodedInfo = string.Format("[JBD V12] 控制MOS错误 (0x81): 非法动作值 XX=0x{0:X2}", xx);
+                            return true;
+                        }
+
+                        bool en = (xx == 0x00);
+                        if (yy == 0x00)
+                        {
+                            model.StatusDischargeEnable = en;
+                            _softLockDisMos = !en;
+                        }
+                        else if (yy == 0x01)
+                        {
+                            model.StatusChargeEnable = en;
+                            _softLockChgMos = !en;
+                        }
+                        else if (yy == 0x03)
+                        {
+                            _softLockPreDisMos = !en;
+                        }
+                        else if (yy == 0x0A)
+                        {
+                            model.StatusChargeEnable = en;
+                            model.StatusDischargeEnable = en;
+                            _softLockChgMos = !en;
+                            _softLockDisMos = !en;
+                        }
+                        else
+                        {
+                            txResponse = JbdChecksum.BuildResponse(0xFB, 0x81, new byte[0], callbackId);
+                            decodedInfo = string.Format("[JBD V12] 控制MOS错误 (0x81): 非法目标 YY=0x{0:X2}", yy);
+                            return true;
+                        }
+
                         txResponse = JbdChecksum.BuildResponse(0xFB, 0x00, new byte[0], callbackId);
-                        decodedInfo = string.Format("[JBD V12] 响应 0xFB 控制MOS: 充MOS={0}, 放MOS={1}",
-                            model.StatusChargeEnable ? "开" : "关", model.StatusDischargeEnable ? "开" : "关");
+                        decodedInfo = string.Format("[JBD V12] 响应 0xFB 控制MOS: 充MOS={0}, 放MOS={1}, 预放MOS={2}",
+                            model.StatusChargeEnable ? "开" : "关", model.StatusDischargeEnable ? "开" : "关", _softLockPreDisMos ? "关" : "开");
                         return true;
                     }
                     else if (cmd == 0x00)
@@ -3124,43 +3385,76 @@ namespace BMS_Protocol_Simulator
                     }
                     else if (cmd == 0xFA)
                     {
-                        // 0xFA: 写配置参数
-                        if (reqDataLen >= 3)
+                        // 0xFA: 写配置参数 (必须先进入工厂模式，且严格校验载荷完整性)
+                        if (!_inFactoryMode)
                         {
-                            byte addrHi = rxBuffer[4];
-                            byte addrLo = rxBuffer[5];
-                            byte countN = rxBuffer[6];
-                            ushort addr = (ushort)((addrHi << 8) | addrLo);
-                            if (reqDataLen >= 3 + countN * 2)
-                            {
-                                for (int k = 0; k < countN; k++)
-                                {
-                                    ushort regIdx = (ushort)(addr + k);
-                                    ushort regVal = (ushort)((rxBuffer[7 + k * 2] << 8) | rxBuffer[7 + k * 2 + 1]);
-                                    switch (regIdx)
-                                    {
-                                        case 0: model.FullCapacity = regVal / 100.0; break;
-                                        case 1: model.RemainingCapacity = regVal / 100.0; break;
-                                        case 7: model.CycleCount = regVal; break;
-                                        case 16: model.CVVoltage = regVal / 100.0; break;
-                                        case 18: model.CutoffVoltage = regVal / 100.0; break;
-                                        case 24: model.MaxChargeCurrent = regVal / 100.0; break;
-                                        case 25:
-                                            short sVal = (short)regVal;
-                                            model.MaxDischargeCurrent = Math.Abs(sVal) / 100.0;
-                                            break;
-                                        case 117: model.CVVoltage = regVal / 10.0; break;
-                                        case 118: model.MaxDischargeCurrent = regVal; break;
-                                        case 119: model.MaxChargeCurrent = regVal; break;
-                                    }
-                                }
-                            }
-                            txResponse = JbdChecksum.BuildResponse(0xFA, 0x00, new byte[] { addrHi, addrLo, countN }, callbackId);
-                            decodedInfo = string.Format("[JBD V12] 响应 0xFA 写参数成功: 起始=0x{0:X4}, 数量={1}", addr, countN);
+                            txResponse = JbdChecksum.BuildResponse(0xFA, 0x81, new byte[0], callbackId);
+                            decodedInfo = "[JBD V12] 写参数错误 (0x81): 未进入工厂模式";
                             return true;
                         }
-                        txResponse = JbdChecksum.BuildResponse(0xFA, 0x81, new byte[0], callbackId);
-                        decodedInfo = "[JBD V12] 写参数错误 (0x81)";
+
+                        if (reqDataLen < 5)
+                        {
+                            txResponse = JbdChecksum.BuildResponse(0xFA, 0x81, new byte[0], callbackId);
+                            decodedInfo = string.Format("[JBD V12] 写参数错误 (0x81): 载荷过短 ({0} < 5)", reqDataLen);
+                            return true;
+                        }
+
+                        byte addrHi = rxBuffer[4];
+                        byte addrLo = rxBuffer[5];
+                        byte countN = rxBuffer[6];
+                        ushort addr = (ushort)((addrHi << 8) | addrLo);
+
+                        if (countN == 0 || countN > 95 || reqDataLen != 3 + countN * 2)
+                        {
+                            txResponse = JbdChecksum.BuildResponse(0xFA, 0x81, new byte[0], callbackId);
+                            decodedInfo = string.Format("[JBD V12] 写参数错误 (0x81): 数量 N={0} 与载荷长度 {1} 不匹配", countN, reqDataLen);
+                            return true;
+                        }
+
+                        bool batchHasP29 = false;
+                        bool batchBit12 = false;
+                        for (int k = 0; k < countN; k++)
+                        {
+                            if ((ushort)(addr + k) == 29)
+                            {
+                                ushort p29Val = (ushort)((rxBuffer[7 + k * 2] << 8) | rxBuffer[7 + k * 2 + 1]);
+                                batchHasP29 = true;
+                                batchBit12 = (p29Val & 0x1000) != 0;
+                                break;
+                            }
+                        }
+
+                        bool writeUnit100mA = batchHasP29 ? batchBit12 : ShouldUseUnit100mA(model);
+                        double writeCapCurrScale = writeUnit100mA ? 10.0 : 100.0;
+
+                        for (int k = 0; k < countN; k++)
+                        {
+                            ushort regIdx = (ushort)(addr + k);
+                            ushort regVal = (ushort)((rxBuffer[7 + k * 2] << 8) | rxBuffer[7 + k * 2 + 1]);
+                            switch (regIdx)
+                            {
+                                case 0: model.FullCapacity = regVal / writeCapCurrScale; break;
+                                case 1: model.RemainingCapacity = regVal / writeCapCurrScale; break;
+                                case 7: model.CycleCount = regVal; break;
+                                case 16: model.CVVoltage = regVal / 100.0; break;
+                                case 18: model.CutoffVoltage = regVal / 100.0; break;
+                                case 24: model.MaxChargeCurrent = regVal / writeCapCurrScale; break;
+                                case 25:
+                                    short sVal = (short)regVal;
+                                    model.MaxDischargeCurrent = Math.Abs((int)sVal) / writeCapCurrScale;
+                                    break;
+                                case 29: _funcConfigBits = regVal; break;
+                                case 30: _ntcConfigMask = regVal; break;
+                                case 112: model.FullCapacity = regVal / writeCapCurrScale; break;
+                                case 117: model.CVVoltage = regVal / 10.0; break;
+                                case 118: model.MaxDischargeCurrent = regVal; break;
+                                case 119: model.MaxChargeCurrent = regVal; break;
+                            }
+                        }
+
+                        txResponse = JbdChecksum.BuildResponse(0xFA, 0x00, new byte[] { addrHi, addrLo, countN }, callbackId);
+                        decodedInfo = string.Format("[JBD V12] 响应 0xFA 写参数成功: 起始=0x{0:X4}, 数量={1}", addr, countN);
                         return true;
                     }
                     else if (cmd == 0x0A)
