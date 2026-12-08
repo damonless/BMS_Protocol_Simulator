@@ -76,6 +76,9 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite5_ProtocolDissector_Modbus10_And_BitfieldExpansions", Suite5_ProtocolDissector_Modbus10_And_BitfieldExpansions);
             RunTest("Suite5_ProtocolDissector_PylontechV36_FullInfo_And_Rtn", Suite5_ProtocolDissector_PylontechV36_FullInfo_And_Rtn);
             RunTest("Suite5_ProtocolDissector_JbdV12_Fixes_And_Payloads", Suite5_ProtocolDissector_JbdV12_Fixes_And_Payloads);
+            RunTest("Suite5_CaptureReportExporter_MdCsvJson_AndZeroFakeDefaults", Suite5_CaptureReportExporter_MdCsvJson_AndZeroFakeDefaults);
+            RunTest("Suite5_CaptureFilter_NonDestructive_AndDissectorRecord", Suite5_CaptureFilter_NonDestructive_AndDissectorRecord);
+            RunTest("Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose", Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose);
 
             Console.WriteLine("--------------------------------------------------");
             Console.WriteLine("Summary: {0} passed, {1} failed", _passed, _failed);
@@ -4740,6 +4743,537 @@ namespace BMS_Protocol_Simulator
 
             string repF6WriteAck = ProtocolDissector.DissectFrame(JbdChecksum.BuildResponse(0xF6, 0x00, new byte[0]), new DissectContext { IsTx = false });
             AssertContains(repF6WriteAck, "0xF6 写电芯内阻确认 OK", "JBD 0xF6 write ACK");
+        }
+
+        private sealed class StrictJsonValidator
+        {
+            private readonly string _s;
+            private int _pos;
+
+            public StrictJsonValidator(string s)
+            {
+                _s = s ?? "";
+                _pos = 0;
+            }
+
+            public void Validate()
+            {
+                SkipWhitespace();
+                ParseValue();
+                SkipWhitespace();
+                if (_pos != _s.Length)
+                    throw new Exception("Unexpected trailing JSON content at index " + _pos);
+            }
+
+            private void SkipWhitespace()
+            {
+                while (_pos < _s.Length)
+                {
+                    char c = _s[_pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') _pos++;
+                    else break;
+                }
+            }
+
+            private void ParseValue()
+            {
+                SkipWhitespace();
+                if (_pos >= _s.Length) throw new Exception("Unexpected end of JSON");
+                char c = _s[_pos];
+                if (c == '{') ParseObject();
+                else if (c == '[') ParseArray();
+                else if (c == '"') ParseString();
+                else if (c == 't') ExpectLiteral("true");
+                else if (c == 'f') ExpectLiteral("false");
+                else if (c == 'n') ExpectLiteral("null");
+                else if (c == '-' || (c >= '0' && c <= '9')) ParseNumber();
+                else throw new Exception("Invalid JSON token '" + c + "' at index " + _pos);
+            }
+
+            private void ExpectLiteral(string lit)
+            {
+                if (_pos + lit.Length > _s.Length || string.CompareOrdinal(_s, _pos, lit, 0, lit.Length) != 0)
+                    throw new Exception("Expected '" + lit + "' at index " + _pos);
+                _pos += lit.Length;
+            }
+
+            private void ParseObject()
+            {
+                _pos++;
+                SkipWhitespace();
+                if (_pos < _s.Length && _s[_pos] == '}') { _pos++; return; }
+                while (true)
+                {
+                    SkipWhitespace();
+                    if (_pos >= _s.Length || _s[_pos] != '"')
+                        throw new Exception("Expected object key string at index " + _pos);
+                    ParseString();
+                    SkipWhitespace();
+                    if (_pos >= _s.Length || _s[_pos] != ':')
+                        throw new Exception("Expected ':' after object key at index " + _pos);
+                    _pos++;
+                    ParseValue();
+                    SkipWhitespace();
+                    if (_pos < _s.Length && _s[_pos] == ',') { _pos++; continue; }
+                    if (_pos < _s.Length && _s[_pos] == '}') { _pos++; return; }
+                    throw new Exception("Expected ',' or '}' in object at index " + _pos);
+                }
+            }
+
+            private void ParseArray()
+            {
+                _pos++;
+                SkipWhitespace();
+                if (_pos < _s.Length && _s[_pos] == ']') { _pos++; return; }
+                while (true)
+                {
+                    ParseValue();
+                    SkipWhitespace();
+                    if (_pos < _s.Length && _s[_pos] == ',') { _pos++; continue; }
+                    if (_pos < _s.Length && _s[_pos] == ']') { _pos++; return; }
+                    throw new Exception("Expected ',' or ']' in array at index " + _pos);
+                }
+            }
+
+            private void ParseString()
+            {
+                _pos++;
+                while (_pos < _s.Length)
+                {
+                    char c = _s[_pos++];
+                    if (c == '"') return;
+                    if (c < 0x20)
+                        throw new Exception("Unescaped control char 0x" + ((int)c).ToString("X2") + " in JSON string at index " + (_pos - 1));
+                    if (c == '\\')
+                    {
+                        if (_pos >= _s.Length) throw new Exception("Unterminated escape in JSON string");
+                        char esc = _s[_pos++];
+                        if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't')
+                            continue;
+                        if (esc == 'u')
+                        {
+                            if (_pos + 4 > _s.Length) throw new Exception("Incomplete \\u escape in JSON string");
+                            for (int i = 0; i < 4; i++)
+                            {
+                                char h = _s[_pos++];
+                                bool isHex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                                if (!isHex) throw new Exception("Invalid hex digit in \\u escape at index " + (_pos - 1));
+                            }
+                            continue;
+                        }
+                        throw new Exception("Invalid escape '\\" + esc + "' in JSON string");
+                    }
+                }
+                throw new Exception("Unterminated JSON string");
+            }
+
+            private void ParseNumber()
+            {
+                int start = _pos;
+                if (_s[_pos] == '-') _pos++;
+                if (_pos >= _s.Length) throw new Exception("Incomplete JSON number at index " + start);
+                if (_s[_pos] == '0')
+                {
+                    _pos++;
+                }
+                else if (_s[_pos] >= '1' && _s[_pos] <= '9')
+                {
+                    while (_pos < _s.Length && _s[_pos] >= '0' && _s[_pos] <= '9') _pos++;
+                }
+                else
+                {
+                    throw new Exception("Invalid JSON number at index " + start);
+                }
+                if (_pos < _s.Length && _s[_pos] == '.')
+                {
+                    _pos++;
+                    if (_pos >= _s.Length || _s[_pos] < '0' || _s[_pos] > '9')
+                        throw new Exception("Invalid JSON fraction at index " + _pos);
+                    while (_pos < _s.Length && _s[_pos] >= '0' && _s[_pos] <= '9') _pos++;
+                }
+                if (_pos < _s.Length && (_s[_pos] == 'e' || _s[_pos] == 'E'))
+                {
+                    _pos++;
+                    if (_pos < _s.Length && (_s[_pos] == '+' || _s[_pos] == '-')) _pos++;
+                    if (_pos >= _s.Length || _s[_pos] < '0' || _s[_pos] > '9')
+                        throw new Exception("Invalid JSON exponent at index " + _pos);
+                    while (_pos < _s.Length && _s[_pos] >= '0' && _s[_pos] <= '9') _pos++;
+                }
+            }
+        }
+
+        private static void Suite5_CaptureReportExporter_MdCsvJson_AndZeroFakeDefaults()
+        {
+            MasterTelemetrySnapshot snap = new MasterTelemetrySnapshot();
+            snap.ProtocolName = "CVTE (Modbus RTU)";
+            snap.TargetId = 1;
+            snap.SuccessfulFrames = 10;
+            snap.ExceptionFrames = 1;
+            snap.Voltage = 53.20;
+            snap.Current = -12.34;
+            snap.SOC = 82.5;
+            snap.CellCount = 4;
+            snap.CellVoltagesMv = new ushort[] { 3310, 3325, 3305, 3330 };
+            snap.TemperaturesC = new double[] { 25.5, 27.0 };
+            snap.CVVoltage = double.NaN;
+            snap.CutoffVoltage = double.PositiveInfinity;
+            snap.RawRegisters["REG_0020"] = 0x1066;
+            snap.RawBitmaps["STATUS_0020"] = "Charge|Discharge";
+            snap.ExtraFields["EscapedNote"] = "Line1\nLine2\t\"Quote\"\\Slash\x01";
+
+            LatencyStatistics stats = new LatencyStatistics();
+            stats.Record(new TransactionTiming { TxWireMs = 0.83, RttTotalMs = 15.20, TFirstRawMs = 10.10, TTurnaroundEstMs = 9.27, TFrameMs = 5.10, HasResponse = true });
+            stats.Record(new TransactionTiming { TxWireMs = 0.83, RttTotalMs = 25.40, TFirstRawMs = 18.00, TTurnaroundEstMs = 17.17, TFrameMs = 7.40, HasResponse = true });
+            LatencyStatsSnapshot lat = stats.GetSnapshot();
+
+            CaptureRecord txRec = new CaptureRecord
+            {
+                SequenceId = 1,
+                TransactionId = 1,
+                Timestamp = new DateTime(2026, 12, 8, 10, 30, 0, DateTimeKind.Utc),
+                IsTx = true,
+                Kind = CaptureRecordKind.TxRequest,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 12,
+                RequestTag = "PollMain",
+                RawBytes = new byte[] { 0x01, 0x03, 0x00, 0x20, 0x00, 0x0C, 0x45, 0xC5 },
+                Timing = new TransactionTiming { TxWireMs = 0.83, HasResponse = false },
+                Summary = "TX Poll 0x0020"
+            };
+            CaptureRecord rxOk = new CaptureRecord
+            {
+                SequenceId = 2,
+                TransactionId = 1,
+                Timestamp = new DateTime(2026, 12, 8, 10, 30, 0, DateTimeKind.Utc).AddMilliseconds(15),
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 12,
+                RequestTag = "PollMain",
+                TxContextBytes = txRec.RawBytes,
+                RawBytes = new byte[] { 0x01, 0x03, 0x18, 0x10, 0x66, 0x14, 0xC8 },
+                Timing = new TransactionTiming { TxWireMs = 0.83, RttTotalMs = 15.20, TFirstRawMs = 10.10, TTurnaroundEstMs = 9.27, TFrameMs = 5.10, HasResponse = true },
+                Summary = "Read 0x0020, \"CVTE\" ok"
+            };
+            CaptureRecord rxBad = new CaptureRecord
+            {
+                SequenceId = 3,
+                TransactionId = 2,
+                Timestamp = new DateTime(2026, 12, 8, 10, 30, 1, DateTimeKind.Utc),
+                IsTx = false,
+                Kind = CaptureRecordKind.RxBadChecksum,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0040,
+                RequestRegisterCount = 12,
+                RequestTag = "PollCells",
+                RawBytes = new byte[] { 0x01, 0x03, 0x02, 0xAA, 0xBB, 0x00, 0x00 },
+                Timing = new TransactionTiming { TxWireMs = 0.83, RttTotalMs = 25.40, TFirstRawMs = 18.00, TTurnaroundEstMs = 17.17, TFrameMs = 7.40, HasResponse = true },
+                Summary = "Bad frame, \"test\"\\slash",
+                ErrorReason = "CRC error, expected \"0x1234\"\nline2\t\x02"
+            };
+
+            CaptureReportContext ctx = new CaptureReportContext
+            {
+                GeneratedAt = new DateTime(2026, 12, 8, 10, 30, 5, DateTimeKind.Utc),
+                PortName = "COM5",
+                BaudRate = 9600,
+                LineConfig = "8N1",
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                Profile = PollProfile.Full,
+                Snapshot = snap,
+                Latency = lat,
+                Records = new CaptureRecord[] { txRec, rxOk, rxBad },
+                TotalWritten = 3,
+                DroppedCount = 0
+            };
+
+            // 1. Markdown verification
+            string md = CaptureReportExporter.ExportMarkdown(ctx);
+            AssertContains(md, "01 03 00 20 00 0C 45 C5", "MD contains full TX raw HEX");
+            AssertContains(md, "01 03 18 10 66 14 C8", "MD contains full RX raw HEX");
+            AssertContains(md, "01 03 02 AA BB 00 00", "MD contains full bad frame HEX");
+            AssertContains(md, "| RTT_total | 25.40 | 15.20 | 20.30 | 25.40 | 25.40 |", "MD contains RTT_total 4D stats");
+            AssertContains(md, "| T_first_raw | 18.00 | -- | -- | -- | -- |", "MD contains T_first_raw");
+            AssertContains(md, "| T_turnaround_est | 17.17 | -- | 13.22 | -- | 17.17 |", "MD contains T_turnaround_est");
+            AssertContains(md, "| T_frame | 7.40 | -- | -- | -- | -- |", "MD contains T_frame");
+            AssertContains(md, "Max = `3330 mV`, Min = `3305 mV`, ΔV = `25 mV` (4 节)", "MD contains cell summary");
+            AssertContains(md, "| Cell #1 | 3310 | 3.310 |  |", "MD contains Cell #1");
+            AssertContains(md, "| Cell #3 | 3305 | 3.305 | Min |", "MD contains Cell #3 Min");
+            AssertContains(md, "| Cell #4 | 3330 | 3.330 | Max |", "MD contains Cell #4 Max");
+            AssertContains(md, "| Temp #1 | 25.5 |", "MD contains Temp #1");
+            AssertContains(md, "| Temp #2 | 27.0 |", "MD contains Temp #2");
+            AssertContains(md, "| Register | REG_0020 | 0x1066 (4198) |", "MD contains register");
+            AssertContains(md, "| Bitmap | STATUS_0020 | Charge\\|Discharge |", "MD contains escaped bitmap");
+            AssertContains(md, "| SN | -- | 厂商 | -- |", "MD shows -- for missing SN/manufacturer");
+            AssertContains(md, "| 固件版本 (FW) | -- | 硬件版本 (HW) | -- |", "MD shows -- for missing FW/HW");
+            AssertContains(md, "| 电池型号 | -- | 串数 | 4S |", "MD shows -- for missing batteryModel");
+            AssertContains(md, "| SOC | 82.5 % | SOH | -- |", "MD shows -- for missing SOH");
+            AssertContains(md, "| 温度 | -- | 循环次数 | -- |", "MD shows -- for missing temperature/cycles");
+            AssertContains(md, "| CV 恒压点 | -- | 放电截止点 | -- |", "MD shows -- for NaN/Infinity CV/Cutoff");
+            AssertContains(md, "| 充/放使能 | -- / -- | 均衡 / 休眠 | -- / -- |", "MD shows -- for missing booleans");
+
+            string emptyMd = CaptureReportExporter.ExportMarkdown(new CaptureReportContext());
+            AssertContains(emptyMd, "| 串口 | -- |", "Empty MD port shows --");
+            AssertContains(emptyMd, "| 波特率 | -- |", "Empty MD baud shows --");
+            AssertContains(emptyMd, "| RTT_total | -- | -- | -- | -- | -- |", "Empty MD latency shows --");
+            AssertContains(emptyMd, "-- (未采集)", "Empty MD cells/temps show -- (未采集)");
+            AssertContains(emptyMd, "-- (无原始寄存器或扩展字段)", "Empty MD raw shows --");
+            AssertContains(emptyMd, "-- (无抓包记录)", "Empty MD captures show --");
+
+            // 2. CSV RFC 4180 escaping verification
+            string csv = CaptureReportExporter.ExportCsv(ctx);
+            AssertContains(csv, "Seq,TransactionId,Timestamp,Direction,Kind,Protocol,TargetId,FuncCode,StartAddr,RegCount,RttMs,FirstRawMs,TurnaroundEstMs,FrameMs,TxWireMs,RawHex,Summary,ErrorReason", "CSV header");
+            AssertContains(csv, "\"Read 0x0020, \"\"CVTE\"\" ok\"", "CSV RFC 4180 quotes & doubles quotes in Summary");
+            AssertContains(csv, "\"Bad frame, \"\"test\"\"\\slash\"", "CSV RFC 4180 escapes quotes in bad Summary");
+            AssertContains(csv, "\"CRC error, expected \"\"0x1234\"\"\nline2\t\x02\"", "CSV RFC 4180 escapes comma/quote/newline in ErrorReason");
+
+            // 3. JSON validity, null for missing & NaN/Infinity, control/quote/backslash escaping
+            string json = CaptureReportExporter.ExportJson(ctx);
+            new StrictJsonValidator(json).Validate();
+            AssertContains(json, "\"serialNumber\":null", "JSON missing serialNumber -> null");
+            AssertContains(json, "\"firmwareVersion\":null", "JSON missing firmwareVersion -> null");
+            AssertContains(json, "\"soh\":null", "JSON missing soh -> null");
+            AssertContains(json, "\"cycleCount\":null", "JSON missing cycleCount -> null");
+            AssertContains(json, "\"lastUpdatedUtc\":null", "JSON missing lastUpdatedUtc -> null");
+            AssertContains(json, "\"statusChargeEnable\":null", "JSON missing bool -> null");
+            AssertContains(json, "\"cvVoltage\":null", "JSON NaN cvVoltage -> null");
+            AssertContains(json, "\"cutoffVoltage\":null", "JSON Infinity cutoffVoltage -> null");
+            AssertContains(json, "\\\"Quote\\\"", "JSON escapes double quotes");
+            AssertContains(json, "\\\\Slash", "JSON escapes backslash");
+            AssertContains(json, "\\n", "JSON escapes newline");
+            AssertContains(json, "\\t", "JSON escapes tab");
+            AssertContains(json, "\\u0001", "JSON escapes 0x01 control char");
+            AssertContains(json, "\\u0002", "JSON escapes 0x02 control char");
+            AssertNotContains(json, "NaN", "JSON must never contain bare NaN");
+            AssertNotContains(json, "Infinity", "JSON must never contain bare Infinity");
+
+            MasterTelemetrySnapshot nanArrSnap = snap.Clone();
+            nanArrSnap.TemperaturesC = new double[] { 25.5, double.NaN, double.PositiveInfinity, double.NegativeInfinity };
+            CaptureReportContext nanArrCtx = new CaptureReportContext { Snapshot = nanArrSnap, Latency = new LatencyStatsSnapshot { SampleCount = 1, LastRttMs = double.NaN, AvgRttMs = double.PositiveInfinity } };
+            string nanArrJson = CaptureReportExporter.ExportJson(nanArrCtx);
+            new StrictJsonValidator(nanArrJson).Validate();
+            AssertContains(nanArrJson, "\"temperaturesC\":[25.5,null,null,null]", "JSON array NaN/Infinity -> null");
+            AssertContains(nanArrJson, "\"lastRttMs\":null", "JSON latency NaN -> null");
+            AssertContains(nanArrJson, "\"avgRttMs\":null", "JSON latency Infinity -> null");
+
+            // 4. SaveToFile UTF-8 without BOM verification & cleanup
+            string tempPath = Path.Combine(Path.GetTempPath(), "bms_report_test_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                CaptureReportExporter.SaveToFile(tempPath, json);
+                byte[] fileBytes = File.ReadAllBytes(tempPath);
+                AssertTrue(fileBytes.Length >= 3, "Saved file has >= 3 bytes");
+                bool hasUtf8Bom = (fileBytes[0] == 0xEF && fileBytes[1] == 0xBB && fileBytes[2] == 0xBF);
+                AssertFalse(hasUtf8Bom, "SaveToFile must write UTF-8 WITHOUT BOM");
+                AssertEqual((byte)'{', fileBytes[0], "JSON file starts with '{'");
+                AssertEqual(json, Encoding.UTF8.GetString(fileBytes), "Saved UTF-8 content matches ExportJson");
+            }
+            finally
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+        }
+
+        private static void Suite5_CaptureFilter_NonDestructive_AndDissectorRecord()
+        {
+            CaptureRingBuffer ring = new CaptureRingBuffer(64);
+            byte[] cvteReq = BuildModbusRead(1, 0x03, 0x0020, 12);
+            byte[] cvteOk = new byte[] { 0x01, 0x03, 0x04, 0x10, 0x66, 0x14, 0xC8, 0xF5, 0x1A };
+            byte[] badCrc = new byte[] { 0x01, 0x03, 0x04, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00 };
+            byte[] shortFrame = new byte[] { 0x01, 0x03 };
+            byte[] pylonReq = BuildPylonFrame("200246610000");
+            byte[] noise = new byte[] { 0x55, 0xAA, 0xCA, 0xFE };
+
+            CaptureRecord rTx = ring.Append(new CaptureRecord { IsTx = true, Kind = CaptureRecordKind.TxRequest, ProtocolName = "CVTE (Modbus RTU)", TargetId = 1, RequestFunctionCode = 0x03, RequestStartAddress = 0x0020, RequestRegisterCount = 12, RawBytes = cvteReq, Summary = "TX CVTE read" });
+            CaptureRecord rOk = ring.Append(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.RxValid, ProtocolName = "CVTE (Modbus RTU)", TargetId = 1, RequestFunctionCode = 0x03, RequestStartAddress = 0x0020, RequestRegisterCount = 2, TxContextBytes = cvteReq, RawBytes = cvteOk, Summary = "RX CVTE valid" });
+            CaptureRecord rBadCrc = ring.Append(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.RxBadChecksum, ProtocolName = "CVTE (Modbus RTU)", TargetId = 1, RequestFunctionCode = 0x03, RequestStartAddress = 0x0020, RequestRegisterCount = 2, TxContextBytes = cvteReq, RawBytes = badCrc, Summary = "Bad checksum", ErrorReason = "CRC16 校验失败" });
+            CaptureRecord rShort = ring.Append(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.RxShortOrTruncated, ProtocolName = "GROWATT (Modbus RTU)", TargetId = 1, RequestFunctionCode = 0x03, RequestStartAddress = 0x0014, RequestRegisterCount = 15, RawBytes = shortFrame, Summary = "Short frame", ErrorReason = "接收帧过短截断" });
+            CaptureRecord rTimeout = ring.Append(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.RxTimeout, ProtocolName = "PYLONTECH (RS485 ASCII)", TargetId = 2, RequestFunctionCode = 0x61, TxContextBytes = pylonReq, RawBytes = null, Timing = new TransactionTiming { RttTotalMs = 150.0, TxWireMs = 1.5, HasResponse = false }, Summary = "Timeout waiting slave", ErrorReason = "从机超时未应答 (150ms)" });
+            CaptureRecord rNoise = ring.Append(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.BusNoise, ProtocolName = "JBD (RS485/UART V12)", TargetId = 1, RawBytes = noise, Summary = "Idle bus noise", ErrorReason = "总线杂波干扰" });
+
+            AssertEqual(6, ring.Count, "RingBuffer initial count == 6");
+            CaptureRecord[] beforeSnap = ring.SnapshotAll();
+            AssertEqual(6, beforeSnap.Length, "SnapshotAll initial length == 6");
+
+            // Filter verification
+            AssertFalse(CaptureReportExporter.MatchesCaptureFilter(null, false, "", ""), "Null record rejected");
+            AssertFalse(CaptureReportExporter.MatchesCaptureFilter(rTx, true, "全部", ""), "errorsOnly excludes TxRequest");
+            AssertFalse(CaptureReportExporter.MatchesCaptureFilter(rOk, true, "全部", ""), "errorsOnly excludes RxValid");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rBadCrc, true, "全部", ""), "errorsOnly includes RxBadChecksum");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rShort, true, "全部", ""), "errorsOnly includes RxShortOrTruncated");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rTimeout, true, "全部", ""), "errorsOnly includes RxTimeout");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rNoise, true, "全部", ""), "errorsOnly includes BusNoise");
+
+            int cvteCount = 0;
+            int cvteErrCount = 0;
+            int allErrCount = 0;
+            for (int i = 0; i < beforeSnap.Length; i++)
+            {
+                if (CaptureReportExporter.MatchesCaptureFilter(beforeSnap[i], false, "cvte", "")) cvteCount++;
+                if (CaptureReportExporter.MatchesCaptureFilter(beforeSnap[i], true, "CVTE", "")) cvteErrCount++;
+                if (CaptureReportExporter.MatchesCaptureFilter(beforeSnap[i], true, "全部", "")) allErrCount++;
+            }
+            AssertEqual(3, cvteCount, "Protocol filter 'cvte' matches 3 CVTE records");
+            AssertEqual(1, cvteErrCount, "Protocol filter 'CVTE' + errorsOnly matches 1 record");
+            AssertEqual(4, allErrCount, "errorsOnly + '全部' matches 4 anomaly records");
+
+            // Keyword + HEX substring filtering
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rBadCrc, false, "全部", "DE AD"), "Keyword matches uppercase HEX substring");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rNoise, false, "", "ca fe"), "Keyword matches lowercase HEX substring");
+            AssertFalse(CaptureReportExporter.MatchesCaptureFilter(rOk, false, "全部", "DE AD"), "Keyword rejects non-matching HEX");
+            AssertTrue(CaptureReportExporter.MatchesCaptureFilter(rTimeout, true, "PYLONTECH", "超时"), "Protocol + error keyword matches RxTimeout");
+            AssertFalse(CaptureReportExporter.MatchesCaptureFilter(rShort, false, "GROWATT", "超时"), "Keyword mismatch returns false");
+
+            // Non-destructive verification
+            AssertEqual(6, ring.Count, "Filtering must not change RingBuffer.Count");
+            AssertEqual(6L, ring.TotalWritten, "Filtering must not change RingBuffer.TotalWritten");
+            CaptureRecord[] afterSnap = ring.SnapshotAll();
+            AssertEqual(beforeSnap.Length, afterSnap.Length, "SnapshotAll length unchanged after filtering");
+            for (int i = 0; i < beforeSnap.Length; i++)
+            {
+                AssertEqual(beforeSnap[i].SequenceId, afterSnap[i].SequenceId, "SequenceId preserved at " + i);
+                AssertEqual(beforeSnap[i].Kind, afterSnap[i].Kind, "Kind preserved at " + i);
+            }
+
+            // Dissect abnormal/bad records
+            string repBadCrc = ProtocolDissector.DissectCaptureRecord(rBadCrc);
+            AssertContains(repBadCrc, "BMS 协议帧深度解剖报告", "Dissect bad CRC header");
+            AssertContains(repBadCrc, "RxBadChecksum", "Dissect bad CRC kind");
+            AssertContains(repBadCrc, "校验错误 (FAIL)", "Dissect bad CRC fail");
+            AssertContains(repBadCrc, "CRC16 校验失败", "Dissect bad CRC error reason");
+
+            string repShort = ProtocolDissector.DissectCaptureRecord(rShort);
+            AssertContains(repShort, "BMS 协议帧深度解剖报告", "Dissect short header");
+            AssertContains(repShort, "RxShortOrTruncated", "Dissect short kind");
+            AssertContains(repShort, "2 Bytes", "Dissect short length");
+            AssertContains(repShort, "帧长度不足 4 字节", "Dissect short notice");
+
+            string repTimeout = ProtocolDissector.DissectCaptureRecord(rTimeout);
+            AssertContains(repTimeout, "BMS 协议帧深度解剖报告", "Dissect timeout header");
+            AssertContains(repTimeout, "RxTimeout", "Dissect timeout kind");
+            AssertContains(repTimeout, "关联请求", "Dissect timeout TX context");
+            AssertContains(repTimeout, "无可解析的原始字节流", "Dissect timeout empty payload notice");
+
+            string repNoise = ProtocolDissector.DissectCaptureRecord(rNoise);
+            AssertContains(repNoise, "BMS 协议帧深度解剖报告", "Dissect noise header");
+            AssertContains(repNoise, "BusNoise", "Dissect noise kind");
+            AssertContains(repNoise, "55 AA CA FE", "Dissect noise raw HEX");
+            AssertContains(repNoise, "总线杂波干扰", "Dissect noise error reason");
+        }
+
+        private static void Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose()
+        {
+            MasterDashboardControl dashRef;
+            using (MasterDashboardControl dash = new MasterDashboardControl())
+            {
+                dashRef = dash;
+
+                // 1. Feed empty snapshot -> zero fake defaults
+                dash.UpdateData(new MasterTelemetrySnapshot(), new LatencyStatsSnapshot());
+                AssertEqual(0, dash.CellRowCount, "Empty snapshot CellRowCount == 0");
+                AssertEqual(0, dash.TempRowCount, "Empty snapshot TempRowCount == 0");
+                AssertEqual(0, dash.RawRowCount, "Empty snapshot RawRowCount == 0");
+                AssertContains(dash.SummaryIdentityText, "协议: --", "Empty SummaryIdentityText protocol is --");
+                AssertContains(dash.SummaryIdentityText, "SN: --", "Empty SummaryIdentityText SN is --");
+                AssertContains(dash.SummaryIdentityText, "总压: --", "Empty SummaryIdentityText voltage is --");
+                AssertContains(dash.LatencySummaryText, "样本数: 0", "Empty LatencySummaryText samples == 0");
+                AssertContains(dash.LatencySummaryText, "T_first_raw: -- ms", "Empty LatencySummaryText T_first_raw is --");
+                AssertContains(dash.LatencySummaryText, "-- / -- / -- / -- / -- ms", "Empty LatencySummaryText RTT is --");
+                AssertContains(dash.CellSummaryText, "Max: -- mV", "Empty CellSummaryText is --");
+
+                // 2. Feed snapshot with 4 cells, 2 temps, registers & bitmaps
+                MasterTelemetrySnapshot snap1 = new MasterTelemetrySnapshot();
+                snap1.ProtocolName = "CVTE (Modbus RTU)";
+                snap1.TargetId = 1;
+                snap1.SuccessfulFrames = 12;
+                snap1.ExceptionFrames = 1;
+                snap1.SerialNumber = "SN-DASH-001";
+                snap1.FirmwareVersion = "V1.02";
+                snap1.HardwareVersion = "HW-2.0";
+                snap1.ManufacturerName = "CVTE";
+                snap1.BatteryModel = "LFP-16S";
+                snap1.CellCount = 4;
+                snap1.Voltage = 53.20;
+                snap1.Current = 18.50;
+                snap1.Temperature = 26.5;
+                snap1.SOC = 85.0;
+                snap1.SOH = 99;
+                snap1.CellVoltagesMv = new ushort[] { 3300, 3320, 3310, 3340 };
+                snap1.TemperaturesC = new double[] { 25.5, 28.0 };
+                snap1.RawRegisters["REG_0020"] = 0x1066;
+                snap1.RawRegisters["REG_0021"] = 0x14C8;
+                snap1.RawBitmaps["STATUS"] = "Charge|Discharge";
+
+                LatencyStatsSnapshot lat1 = new LatencyStatsSnapshot
+                {
+                    SampleCount = 3,
+                    WindowCount = 3,
+                    LastRttMs = 15.20,
+                    MinRttMs = 12.10,
+                    AvgRttMs = 14.00,
+                    MaxRttMs = 16.50,
+                    P95RttMs = 16.50,
+                    LastFirstRawMs = 10.10,
+                    LastTurnaroundEstMs = 9.20,
+                    AvgTurnaroundEstMs = 8.90,
+                    P95TurnaroundEstMs = 9.50,
+                    LastFrameMs = 5.10
+                };
+
+                dash.UpdateData(snap1, lat1);
+                AssertEqual(4, dash.CellRowCount, "Populated snapshot CellRowCount == 4");
+                AssertEqual(2, dash.TempRowCount, "Populated snapshot TempRowCount == 2");
+                AssertEqual(3, dash.RawRowCount, "Populated snapshot RawRowCount == 3");
+                AssertContains(dash.SummaryIdentityText, "CVTE (Modbus RTU)", "SummaryIdentityText protocol");
+                AssertContains(dash.SummaryIdentityText, "SN-DASH-001", "SummaryIdentityText SN");
+                AssertContains(dash.SummaryIdentityText, "4S", "SummaryIdentityText CellCount");
+                AssertContains(dash.SummaryIdentityText, "53.20V", "SummaryIdentityText Voltage");
+                AssertContains(dash.SummaryIdentityText, "85.0%", "SummaryIdentityText SOC");
+                AssertContains(dash.LatencySummaryText, "样本数: 3", "LatencySummaryText SampleCount");
+                AssertContains(dash.LatencySummaryText, "15.20", "LatencySummaryText LastRttMs");
+                AssertContains(dash.CellSummaryText, "Max: 3340 mV", "CellSummaryText Max");
+                AssertContains(dash.CellSummaryText, "Min: 3300 mV", "CellSummaryText Min");
+                AssertContains(dash.CellSummaryText, "ΔV: 40 mV", "CellSummaryText Delta");
+
+                // 3. Feed updated values with same keys -> in-place update, CellRowCount stays 4
+                MasterTelemetrySnapshot snap2 = snap1.Clone();
+                snap2.SuccessfulFrames = 13;
+                snap2.Voltage = 53.60;
+                snap2.CellVoltagesMv = new ushort[] { 3305, 3330, 3315, 3360 };
+                snap2.TemperaturesC = new double[] { 26.0, 29.0 };
+                snap2.RawRegisters["REG_0020"] = 0x1067;
+                snap2.RawBitmaps["STATUS"] = "Charge";
+                lat1.SampleCount = 4;
+                lat1.LastRttMs = 16.00;
+
+                dash.UpdateData(snap2, lat1);
+                AssertEqual(4, dash.CellRowCount, "In-place update keeps CellRowCount == 4");
+                AssertEqual(2, dash.TempRowCount, "In-place update keeps TempRowCount == 2");
+                AssertEqual(3, dash.RawRowCount, "In-place update keeps RawRowCount == 3");
+                AssertContains(dash.SummaryIdentityText, "53.60V", "In-place update reflects new Voltage");
+                AssertContains(dash.LatencySummaryText, "样本数: 4", "In-place update reflects new SampleCount");
+                AssertContains(dash.CellSummaryText, "Max: 3360 mV", "In-place update reflects new Max");
+                AssertContains(dash.CellSummaryText, "Min: 3305 mV", "In-place update reflects new Min");
+
+                // 4. ClearDisplay -> reverts to -- and CellRowCount == 0
+                dash.ClearDisplay();
+                AssertEqual(0, dash.CellRowCount, "ClearDisplay resets CellRowCount == 0");
+                AssertEqual(0, dash.TempRowCount, "ClearDisplay resets TempRowCount == 0");
+                AssertEqual(0, dash.RawRowCount, "ClearDisplay resets RawRowCount == 0");
+                AssertContains(dash.SummaryIdentityText, "总压: --", "ClearDisplay resets Voltage to --");
+                AssertContains(dash.LatencySummaryText, "样本数: 0", "ClearDisplay resets SampleCount to 0");
+                AssertContains(dash.CellSummaryText, "Max: -- mV", "ClearDisplay resets CellSummaryText to --");
+            }
+            AssertTrue(dashRef.IsDisposed, "MasterDashboardControl disposed cleanly");
         }
     }
 }

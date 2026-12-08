@@ -499,6 +499,7 @@ namespace BMS_Protocol_Simulator
         private ComboBox cboPort;
         private Button btnRefresh;
         private ComboBox cboBaud;
+        private ComboBox cboLineFormat;
         private ComboBox cboProtocol;
         private ComboBox cboWorkMode;
         private CheckBox chkReplyAllIds;
@@ -519,6 +520,9 @@ namespace BMS_Protocol_Simulator
         private ComboBox cboPollInterval;
         private Button btnPollPause;
         private Button btnSinglePoll;
+        private Label lblPollProfile;
+        private ComboBox cboPollProfile;
+        private Button btnExportReport;
         private Label lblHint;
         private FlowLayoutPanel flpQuickPresets;
 
@@ -546,11 +550,29 @@ namespace BMS_Protocol_Simulator
         private double _savedSlaveMaxDisI = 100.0;
 
         // ── 监视器控件 ──
+        private GroupBox gbMonitor;
         private RichTextBox rtbLog;
         private Label lblRxCount, lblTxCount, lblErrCount, lblLatency;
         private CheckBox chkAutoScroll, chkShowTime, chkShowHex, chkFilterAlarmOnly;
         private TextBox txtLogFilter;
         private Button btnClearLog, btnExportLog;
+
+        // ── 主机右半区多 Tab 看板与抓包流控件 ──
+        private TabControl tabMasterRight;
+        private MasterDashboardControl _masterDashboard;
+        private DataGridView dgvCapture;
+        private Label lblCaptureStats;
+        private CheckBox chkCaptureErrOnly;
+        private ComboBox cboCaptureProtoFilter;
+        private TextBox txtCaptureFilter;
+        private CheckBox chkCaptureAutoScroll;
+        private Button btnClearCapture;
+        private Button btnExportCaptureReport;
+        private Timer _masterUiTimer;
+        private long _lastCaptureSeqId = 0;
+        private long _lastSyncedSuccessFrames = -1;
+        private DateTime? _lastSyncedUpdatedUtc = null;
+        private Font _captureGridFont;
 
         // ── 状态栏 ──
         private StatusStrip statusStrip;
@@ -600,6 +622,9 @@ namespace BMS_Protocol_Simulator
 
             _deviceChangeTimer = new Timer { Interval = 250 };
             _deviceChangeTimer.Tick += DeviceChangeTimer_Tick;
+
+            _masterUiTimer = new Timer { Interval = 50 };
+            _masterUiTimer.Tick += MasterUiTimer_Tick;
 
             _model = new BmsDataModel();
             _comm = new SerialCommManager(_model);
@@ -704,6 +729,11 @@ namespace BMS_Protocol_Simulator
             };
             flpTopRow1.Controls.Add(cboBaud);
 
+            cboLineFormat = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(3, 3, 2, 0) };
+            cboLineFormat.Items.AddRange(new object[] { "8N1", "8E1", "8O1" });
+            cboLineFormat.SelectedIndex = 0;
+            flpTopRow1.Controls.Add(cboLineFormat);
+
             Label lblProt = new Label { Text = "协议:", AutoSize = true, Margin = new Padding(6, 6, 2, 0) };
             flpTopRow1.Controls.Add(lblProt);
 
@@ -768,7 +798,7 @@ namespace BMS_Protocol_Simulator
             lblIdTag = new Label { Text = "从机ID:", AutoSize = true, Margin = new Padding(2, 6, 2, 0) };
             flpTopRow2.Controls.Add(lblIdTag);
 
-            numSpecificId = new NumericUpDown { Minimum = 0, Maximum = 15, Value = 1, Width = 42, Enabled = false, Margin = new Padding(0, 3, 8, 0) };
+            numSpecificId = new NumericUpDown { Minimum = 0, Maximum = 247, Value = 1, Width = 50, Enabled = false, Margin = new Padding(0, 3, 8, 0) };
             numSpecificId.ValueChanged += delegate(object s, EventArgs e) {
                 int newId = (int)numSpecificId.Value;
                 bool idChanged = (_comm.TargetSlaveId != (byte)newId);
@@ -916,6 +946,31 @@ namespace BMS_Protocol_Simulator
             };
             flpTopRow2.Controls.Add(btnSinglePoll);
 
+            lblPollProfile = new Label { Text = "档位:", AutoSize = true, Margin = new Padding(2, 6, 2, 0), Visible = false };
+            flpTopRow2.Controls.Add(lblPollProfile);
+
+            cboPollProfile = new ComboBox { Width = 64, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 6, 0), Visible = false };
+            cboPollProfile.Items.AddRange(new object[] { "标准", "全量" });
+            cboPollProfile.SelectedIndex = 0;
+            cboPollProfile.SelectedIndexChanged += delegate(object s, EventArgs e) {
+                if (_comm != null && cboPollProfile.SelectedIndex >= 0)
+                {
+                    _comm.MasterPollProfile = (PollProfile)cboPollProfile.SelectedIndex;
+                    if (!_isUpdatingUi)
+                    {
+                        _comm.NotifyContextReset();
+                        lblStatusText.Text = (_comm.MasterPollProfile == PollProfile.Full)
+                            ? "轮询档位已切换为 [全量]（包含身份/全量寄存器/扩展诊断）"
+                            : "轮询档位已切换为 [标准]（高频核心遥测与电芯电压）";
+                    }
+                }
+            };
+            flpTopRow2.Controls.Add(cboPollProfile);
+
+            btnExportReport = new Button { Text = "导出报告", Width = 74, Height = 25, Margin = new Padding(2, 2, 4, 0), Visible = false };
+            btnExportReport.Click += delegate(object s, EventArgs e) { ExportMasterReport(); };
+            flpTopRow2.Controls.Add(btnExportReport);
+
             tlpTop.Controls.Add(flpTopRow2, 0, 1);
 
             gbTop.Controls.Add(tlpTop);
@@ -960,8 +1015,9 @@ namespace BMS_Protocol_Simulator
             BuildAnalogTab(tabAnalog);
             BuildFlagsTab(tabFlags);
 
-            // ── 右半区：实时报文监视器 ──
+            // ── 右半区：实时报文监视器 & 主机多 Tab 看板 ──
             BuildMonitorPanel(splitMain.Panel2);
+            BuildMasterRightPanel(splitMain.Panel2);
         }
 
         // ══════════════════════════════════════════════════════════
@@ -2050,9 +2106,17 @@ namespace BMS_Protocol_Simulator
         // ══════════════════════════════════════════════════════════
         // 5. 报文监视器与日志面板构建 (实时监视 & 告警/保护摘要颜色高亮)
         // ══════════════════════════════════════════════════════════
+        private sealed class BufferedCaptureGridView : DataGridView
+        {
+            public BufferedCaptureGridView()
+            {
+                this.DoubleBuffered = true;
+            }
+        }
+
         private void BuildMonitorPanel(Panel parent)
         {
-            GroupBox gbMonitor = new GroupBox();
+            gbMonitor = new GroupBox();
             gbMonitor.Text = "实时监视 (双击报文行可查看详情)";
             gbMonitor.Dock = DockStyle.Fill;
             gbMonitor.Font = _flagFontRegular;
@@ -2143,6 +2207,131 @@ namespace BMS_Protocol_Simulator
 
             gbMonitor.Controls.Add(pnlMon);
             parent.Controls.Add(gbMonitor);
+        }
+
+        private void BuildMasterRightPanel(Panel parent)
+        {
+            tabMasterRight = new TabControl();
+            tabMasterRight.Dock = DockStyle.Fill;
+            tabMasterRight.Font = _flagFontRegular;
+            tabMasterRight.Visible = false;
+
+            // ── Tab 1: 实时抓包流 ──
+            TabPage tabCapture = new TabPage("实时抓包流");
+            TableLayoutPanel pnlCap = new TableLayoutPanel();
+            pnlCap.Dock = DockStyle.Fill;
+            pnlCap.RowCount = 2;
+            pnlCap.ColumnCount = 1;
+            pnlCap.Padding = new Padding(2);
+            pnlCap.RowStyles.Add(new RowStyle(SizeType.Absolute, 56f));
+            pnlCap.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            TableLayoutPanel tlpCapBar = new TableLayoutPanel();
+            tlpCapBar.Dock = DockStyle.Fill;
+            tlpCapBar.RowCount = 2;
+            tlpCapBar.ColumnCount = 1;
+            tlpCapBar.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            tlpCapBar.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+
+            FlowLayoutPanel flpCapRow1 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Font = _uiFont85, Margin = new Padding(0), Padding = new Padding(2, 2, 2, 0) };
+            lblCaptureStats = new Label { Text = "总帧:0 | 异常:0 | 丢弃:0", AutoSize = true, Margin = new Padding(2, 4, 8, 0) };
+            chkCaptureAutoScroll = new CheckBox { Text = "自动滚屏", AutoSize = true, Checked = true, Margin = new Padding(4, 3, 6, 0) };
+            btnClearCapture = new Button { Text = "清空", Width = 50, Height = 23, Margin = new Padding(2, 0, 4, 0) };
+            btnClearCapture.Click += delegate(object s, EventArgs e) {
+                if (_comm != null)
+                {
+                    _comm.ClearMasterCapture();
+                    _comm.ResetStatistics();
+                }
+                _lastCaptureSeqId = 0;
+                if (dgvCapture != null) dgvCapture.Rows.Clear();
+                UpdateCaptureStatsLabels();
+                UpdateStatsLabels();
+            };
+            btnExportCaptureReport = new Button { Text = "导出报告", Width = 70, Height = 23, Margin = new Padding(2, 0, 2, 0) };
+            btnExportCaptureReport.Click += delegate(object s, EventArgs e) { ExportMasterReport(); };
+            flpCapRow1.Controls.AddRange(new Control[] { lblCaptureStats, chkCaptureAutoScroll, btnClearCapture, btnExportCaptureReport });
+
+            FlowLayoutPanel flpCapRow2 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Font = _uiFont85, Margin = new Padding(0), Padding = new Padding(2, 2, 2, 0) };
+            chkCaptureErrOnly = new CheckBox { Text = "仅看异常", AutoSize = true, Margin = new Padding(2, 3, 6, 0) };
+            chkCaptureErrOnly.CheckedChanged += delegate(object s, EventArgs e) { RebuildCaptureGridFromBuffer(); };
+
+            cboCaptureProtoFilter = new ComboBox { Width = 98, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 0, 6, 0) };
+            cboCaptureProtoFilter.Items.AddRange(new object[] { "全部", "CVTE", "GROWATT", "VOLTRONIC", "PYLONTECH", "SHENGYANG", "JBD" });
+            cboCaptureProtoFilter.SelectedIndex = 0;
+            cboCaptureProtoFilter.SelectedIndexChanged += delegate(object s, EventArgs e) { RebuildCaptureGridFromBuffer(); };
+
+            Label lblCapKw = new Label { Text = "过滤:", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(2, 4, 2, 0) };
+            txtCaptureFilter = new TextBox { Width = 110, Font = _uiFont8, Margin = new Padding(2, 0, 2, 0) };
+            txtCaptureFilter.TextChanged += delegate(object s, EventArgs e) { RebuildCaptureGridFromBuffer(); };
+            flpCapRow2.Controls.AddRange(new Control[] { chkCaptureErrOnly, cboCaptureProtoFilter, lblCapKw, txtCaptureFilter });
+
+            tlpCapBar.Controls.Add(flpCapRow1, 0, 0);
+            tlpCapBar.Controls.Add(flpCapRow2, 0, 1);
+            pnlCap.Controls.Add(tlpCapBar, 0, 0);
+
+            _captureGridFont = new Font("Consolas", 8.5F, FontStyle.Regular);
+            dgvCapture = new BufferedCaptureGridView
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                RowHeadersVisible = false,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                MultiSelect = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                BackgroundColor = SystemColors.Window,
+                Font = _captureGridFont,
+                EnableHeadersVisualStyles = false,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                ColumnHeadersHeight = 24
+            };
+            dgvCapture.RowTemplate.Height = 21;
+            dgvCapture.ColumnHeadersDefaultCellStyle.Font = _uiFont8;
+            dgvCapture.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(241, 245, 249);
+            dgvCapture.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(30, 41, 59);
+            AddCaptureColumn("#", 7f);
+            AddCaptureColumn("时间", 12f);
+            AddCaptureColumn("分类", 14f);
+            AddCaptureColumn("协议", 12f);
+            AddCaptureColumn("ID", 5f);
+            AddCaptureColumn("RTT(ms)", 9f);
+            AddCaptureColumn("HEX", 20f);
+            AddCaptureColumn("摘要/异常", 21f);
+            dgvCapture.CellDoubleClick += DgvCapture_CellDoubleClick;
+            pnlCap.Controls.Add(dgvCapture, 0, 1);
+            tabCapture.Controls.Add(pnlCap);
+
+            // ── Tab 2: 电池全量看板 ──
+            TabPage tabBoard = new TabPage("电池全量看板");
+            _masterDashboard = new MasterDashboardControl { Dock = DockStyle.Fill };
+            tabBoard.Controls.Add(_masterDashboard);
+
+            tabMasterRight.TabPages.AddRange(new TabPage[] { tabCapture, tabBoard });
+            parent.Controls.Add(tabMasterRight);
+        }
+
+        private void AddCaptureColumn(string header, float weight)
+        {
+            DataGridViewTextBoxColumn col = new DataGridViewTextBoxColumn();
+            col.HeaderText = header;
+            col.SortMode = DataGridViewColumnSortMode.NotSortable;
+            col.FillWeight = weight;
+            dgvCapture.Columns.Add(col);
+        }
+
+        private void DgvCapture_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (dgvCapture == null || e.RowIndex < 0 || e.RowIndex >= dgvCapture.Rows.Count) return;
+            CaptureRecord rec = dgvCapture.Rows[e.RowIndex].Tag as CaptureRecord;
+            if (rec == null) return;
+            string report = ProtocolDissector.DissectCaptureRecord(rec);
+            using (FrameInspectorDialog dlg = new FrameInspectorDialog(report))
+            {
+                dlg.ShowDialog(this);
+            }
         }
 
         // ══════════════════════════════════════════════════════════
@@ -2253,6 +2442,16 @@ namespace BMS_Protocol_Simulator
                 }
 
                 UpdateAlarmProtectionVisualStyles();
+                if (_comm != null && _comm.MasterEngine != null)
+                {
+                    _comm.MasterEngine.ResetTelemetryAndStats();
+                }
+                _lastSyncedSuccessFrames = 0;
+                _lastSyncedUpdatedUtc = null;
+                if (_masterDashboard != null)
+                {
+                    _masterDashboard.ClearDisplay();
+                }
             }
             finally
             {
@@ -2426,6 +2625,15 @@ namespace BMS_Protocol_Simulator
                 cboPollInterval.Visible = true;
                 btnPollPause.Visible = true;
                 if (btnSinglePoll != null) btnSinglePoll.Visible = true;
+                if (lblPollProfile != null) lblPollProfile.Visible = true;
+                if (cboPollProfile != null) cboPollProfile.Visible = true;
+                if (btnExportReport != null) btnExportReport.Visible = true;
+                if (gbMonitor != null) gbMonitor.Visible = false;
+                if (tabMasterRight != null)
+                {
+                    tabMasterRight.Visible = true;
+                    tabMasterRight.BringToFront();
+                }
 
                 if (btnProfile3KU != null) btnProfile3KU.Visible = false;
                 if (btnProfile6KU != null) btnProfile6KU.Visible = false;
@@ -2441,6 +2649,14 @@ namespace BMS_Protocol_Simulator
 
                 _hasMasterTelemetryReceived = false;
                 ClearMasterTelemetryDisplay();
+                if (!wasMaster)
+                {
+                    RebuildCaptureGridFromBuffer();
+                }
+                if (_masterUiTimer != null && !_masterUiTimer.Enabled)
+                {
+                    _masterUiTimer.Start();
+                }
 
                 if (_comm != null && _comm.IsOpen)
                 {
@@ -2469,6 +2685,19 @@ namespace BMS_Protocol_Simulator
                 cboPollInterval.Visible = false;
                 btnPollPause.Visible = false;
                 if (btnSinglePoll != null) btnSinglePoll.Visible = false;
+                if (lblPollProfile != null) lblPollProfile.Visible = false;
+                if (cboPollProfile != null) cboPollProfile.Visible = false;
+                if (btnExportReport != null) btnExportReport.Visible = false;
+                if (_masterUiTimer != null && _masterUiTimer.Enabled)
+                {
+                    _masterUiTimer.Stop();
+                }
+                if (tabMasterRight != null) tabMasterRight.Visible = false;
+                if (gbMonitor != null)
+                {
+                    gbMonitor.Visible = true;
+                    gbMonitor.BringToFront();
+                }
 
                 if (btnProfile3KU != null) btnProfile3KU.Visible = true;
                 if (btnProfile6KU != null) btnProfile6KU.Visible = true;
@@ -2523,16 +2752,349 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnMasterTelemetryUpdated(object sender, BmsDataModel model)
         {
-            SafeBeginInvoke(delegate()
+            if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller)
             {
-                if (this.IsDisposed || _comm == null || _comm.CurrentWorkMode != WorkMode.MasterPoller) return;
+                return;
+            }
+        }
 
-                _hasMasterTelemetryReceived = true;
-                SyncModelToUI();
+        private void MasterUiTimer_Tick(object sender, EventArgs e)
+        {
+            if (this.IsDisposed || this.Disposing || _comm == null || _comm.CurrentWorkMode != WorkMode.MasterPoller) return;
 
-                lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (时延: {1}ms | {2:HH:mm:ss})",
-                    _comm.TargetSlaveId, _comm.LastResponseTimeMs, DateTime.Now);
+            try
+            {
+                long latestSeq;
+                CaptureRecord[] newRecs = _comm.CaptureBuffer.SnapshotSince(_lastCaptureSeqId, out latestSeq);
+                if (latestSeq > _lastCaptureSeqId) _lastCaptureSeqId = latestSeq;
+                if (newRecs != null && newRecs.Length > 0)
+                {
+                    AppendFilteredCaptureRecords(newRecs);
+                }
+
+                MasterTelemetrySnapshot snap = _comm.GetMasterSnapshot();
+                LatencyStatsSnapshot stats = _comm.GetMasterLatencyStats();
+
+                UpdateCaptureStatsLabels(snap);
+                UpdateStatsLabels();
+                if (_masterDashboard != null && !_masterDashboard.IsDisposed)
+                {
+                    _masterDashboard.UpdateData(snap, stats);
+                }
+
+                bool telemetryChanged = (snap.SuccessfulFrames != _lastSyncedSuccessFrames) ||
+                                        (snap.LastUpdatedUtc != _lastSyncedUpdatedUtc);
+                if (telemetryChanged)
+                {
+                    if (snap.HasAnyTelemetry)
+                    {
+                        _hasMasterTelemetryReceived = true;
+                        ProjectMasterSnapshotToLeftControls(snap);
+                        if (snap.SuccessfulFrames > 0)
+                        {
+                            lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (成功帧: {1} | {2:HH:mm:ss})",
+                                _comm.TargetSlaveId, snap.SuccessfulFrames, DateTime.Now);
+                        }
+                    }
+                    else
+                    {
+                        _hasMasterTelemetryReceived = false;
+                        ClearMasterTelemetryDisplay();
+                    }
+                    _lastSyncedSuccessFrames = snap.SuccessfulFrames;
+                    _lastSyncedUpdatedUtc = snap.LastUpdatedUtc;
+                }
+            }
+            catch { }
+        }
+
+        private void GetCaptureFilters(out bool errorsOnly, out string protoFilter, out string keyword)
+        {
+            errorsOnly = (chkCaptureErrOnly != null && chkCaptureErrOnly.Checked);
+            protoFilter = (cboCaptureProtoFilter != null && cboCaptureProtoFilter.SelectedItem != null)
+                ? cboCaptureProtoFilter.SelectedItem.ToString() : "全部";
+            keyword = (txtCaptureFilter != null) ? txtCaptureFilter.Text : "";
+        }
+
+        private void AppendFilteredCaptureRecords(CaptureRecord[] records)
+        {
+            if (dgvCapture == null || dgvCapture.IsDisposed || records == null || records.Length == 0) return;
+            bool errorsOnly;
+            string protoFilter;
+            string keyword;
+            GetCaptureFilters(out errorsOnly, out protoFilter, out keyword);
+
+            List<CaptureRecord> matched = new List<CaptureRecord>();
+            for (int i = 0; i < records.Length; i++)
+            {
+                if (CaptureReportExporter.MatchesCaptureFilter(records[i], errorsOnly, protoFilter, keyword))
+                {
+                    matched.Add(records[i]);
+                }
+            }
+            if (matched.Count == 0) return;
+
+            int startIdx = Math.Max(0, matched.Count - 2000);
+            bool batch = (matched.Count - startIdx) > 4;
+            if (batch && dgvCapture.IsHandleCreated) SendMessage(dgvCapture.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                for (int i = startIdx; i < matched.Count; i++)
+                {
+                    AddCaptureRow(matched[i]);
+                }
+                while (dgvCapture.Rows.Count > 2000)
+                {
+                    dgvCapture.Rows.RemoveAt(0);
+                }
+                if (chkCaptureAutoScroll != null && chkCaptureAutoScroll.Checked && dgvCapture.Rows.Count > 0)
+                {
+                    dgvCapture.FirstDisplayedScrollingRowIndex = dgvCapture.Rows.Count - 1;
+                }
+            }
+            finally
+            {
+                if (batch && dgvCapture.IsHandleCreated)
+                {
+                    SendMessage(dgvCapture.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                    dgvCapture.Invalidate();
+                }
+            }
+        }
+
+        private void AddCaptureRow(CaptureRecord rec)
+        {
+            if (rec == null || dgvCapture == null) return;
+            string dirKind = (rec.IsTx ? "TX " : "RX ") + rec.Kind.ToString();
+            string rttStr = (!rec.IsTx && rec.Timing.HasResponse)
+                ? rec.Timing.RttTotalMs.ToString("F2", CultureInfo.InvariantCulture) : "--";
+            string hexStr = CaptureReportExporter.FormatBytesHex(rec.RawBytes);
+            string sumText = string.IsNullOrEmpty(rec.ErrorReason)
+                ? (rec.Summary ?? "")
+                : ((rec.Summary ?? "") + " [" + rec.ErrorReason + "]").Trim();
+
+            int rowIdx = dgvCapture.Rows.Add(new object[]
+            {
+                rec.SequenceId.ToString(CultureInfo.InvariantCulture),
+                rec.Timestamp.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                dirKind,
+                rec.ProtocolName ?? "",
+                rec.TargetId.ToString(CultureInfo.InvariantCulture),
+                rttStr,
+                hexStr,
+                sumText
             });
+            DataGridViewRow row = dgvCapture.Rows[rowIdx];
+            row.Tag = rec;
+            if (rec.IsErrorOrAnomaly)
+            {
+                row.DefaultCellStyle.ForeColor = Color.FromArgb(185, 28, 28);
+            }
+            else if (rec.IsTx)
+            {
+                row.DefaultCellStyle.ForeColor = Color.FromArgb(29, 78, 216);
+            }
+            else
+            {
+                row.DefaultCellStyle.ForeColor = Color.FromArgb(21, 128, 61);
+            }
+        }
+
+        private void RebuildCaptureGridFromBuffer()
+        {
+            if (dgvCapture == null || dgvCapture.IsDisposed || _comm == null) return;
+            CaptureRecord[] all = _comm.CaptureBuffer.SnapshotAll();
+            if (all.Length > 0)
+            {
+                long maxSeq = all[all.Length - 1].SequenceId;
+                if (maxSeq > _lastCaptureSeqId) _lastCaptureSeqId = maxSeq;
+            }
+
+            bool errorsOnly;
+            string protoFilter;
+            string keyword;
+            GetCaptureFilters(out errorsOnly, out protoFilter, out keyword);
+
+            List<CaptureRecord> matched = new List<CaptureRecord>();
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (CaptureReportExporter.MatchesCaptureFilter(all[i], errorsOnly, protoFilter, keyword))
+                {
+                    matched.Add(all[i]);
+                }
+            }
+
+            if (dgvCapture.IsHandleCreated) SendMessage(dgvCapture.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                dgvCapture.Rows.Clear();
+                int startIdx = Math.Max(0, matched.Count - 2000);
+                for (int i = startIdx; i < matched.Count; i++)
+                {
+                    AddCaptureRow(matched[i]);
+                }
+                if (chkCaptureAutoScroll != null && chkCaptureAutoScroll.Checked && dgvCapture.Rows.Count > 0)
+                {
+                    dgvCapture.FirstDisplayedScrollingRowIndex = dgvCapture.Rows.Count - 1;
+                }
+            }
+            finally
+            {
+                if (dgvCapture.IsHandleCreated)
+                {
+                    SendMessage(dgvCapture.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                    dgvCapture.Invalidate();
+                }
+            }
+            UpdateCaptureStatsLabels();
+        }
+
+        private void UpdateCaptureStatsLabels()
+        {
+            UpdateCaptureStatsLabels(_comm != null ? _comm.GetMasterSnapshot() : null);
+        }
+
+        private void UpdateCaptureStatsLabels(MasterTelemetrySnapshot snap)
+        {
+            if (lblCaptureStats == null || _comm == null) return;
+            long total = _comm.CaptureBuffer.TotalWritten;
+            long errCount = snap != null ? Math.Max(snap.ExceptionFrames, _comm.ErrorCount) : _comm.ErrorCount;
+            long dropped = _comm.CaptureBuffer.DroppedCount;
+            lblCaptureStats.Text = string.Format(CultureInfo.InvariantCulture,
+                "总帧:{0} | 异常:{1} | 丢弃:{2}", total, errCount, dropped);
+        }
+
+        private void SetLeftNullableNumeric(NumericUpDown num, double? val)
+        {
+            if (num == null) return;
+            if (!val.HasValue || double.IsNaN(val.Value) || double.IsInfinity(val.Value))
+            {
+                TextBox tb = GetInnerTextBox(num);
+                if (tb != null) tb.Text = "";
+                _isDirty[num] = false;
+                return;
+            }
+            double clamped = Math.Max((double)num.Minimum, Math.Min((double)num.Maximum, val.Value));
+            UpdateNumericCommitted(num, (decimal)clamped);
+        }
+
+        private void ProjectMasterSnapshotToLeftControls(MasterTelemetrySnapshot snap)
+        {
+            if (snap == null) return;
+            _isUpdatingUi = true;
+            try
+            {
+                SetLeftNullableNumeric(numVoltage, snap.Voltage);
+                SetLeftNullableNumeric(numCurrent, snap.Current);
+                SetLeftNullableNumeric(numTemp, snap.Temperature);
+                SetLeftNullableNumeric(numSoc, snap.SOC);
+                SetLeftNullableNumeric(numSoh, snap.SOH);
+                SetLeftNullableNumeric(numRemCap, snap.RemainingCapacity);
+                SetLeftNullableNumeric(numFullCap, snap.FullCapacity);
+                SetLeftNullableNumeric(numMaxChgI, snap.MaxChargeCurrent);
+                SetLeftNullableNumeric(numMaxDisI, snap.MaxDischargeCurrent);
+                SetLeftNullableNumeric(numCvVolt, snap.CVVoltage);
+                SetLeftNullableNumeric(numCutoffVolt, snap.CutoffVoltage);
+                SetLeftNullableNumeric(numCycleCount, snap.CycleCount.HasValue ? (double?)snap.CycleCount.Value : null);
+
+                chkChgEn.Checked = snap.StatusChargeEnable.HasValue && snap.StatusChargeEnable.Value;
+                chkDisEn.Checked = snap.StatusDischargeEnable.HasValue && snap.StatusDischargeEnable.Value;
+                chkForceChg.Checked = snap.StatusForceCharge.HasValue && snap.StatusForceCharge.Value;
+                chkFullChg.Checked = snap.StatusFullCharge.HasValue && snap.StatusFullCharge.Value;
+                chkBalance.Checked = snap.StatusBalancing.HasValue && snap.StatusBalancing.Value;
+                chkSleep.Checked = snap.StatusSleep.HasValue && snap.StatusSleep.Value;
+
+                chkWarnSingleOv.Checked = snap.WarnSingleOverVolt.HasValue && snap.WarnSingleOverVolt.Value;
+                chkWarnSingleUv.Checked = snap.WarnSingleUnderVolt.HasValue && snap.WarnSingleUnderVolt.Value;
+                chkWarnGlobalOv.Checked = snap.WarnGlobalOverVolt.HasValue && snap.WarnGlobalOverVolt.Value;
+                chkWarnGlobalUv.Checked = snap.WarnGlobalUnderVolt.HasValue && snap.WarnGlobalUnderVolt.Value;
+                chkWarnOc.Checked = snap.WarnOverCurrent.HasValue && snap.WarnOverCurrent.Value;
+                chkWarnHt.Checked = snap.WarnHighTemp.HasValue && snap.WarnHighTemp.Value;
+                chkWarnLt.Checked = snap.WarnLowTemp.HasValue && snap.WarnLowTemp.Value;
+                chkWarnVoltDiff.Checked = snap.WarnVoltDiff.HasValue && snap.WarnVoltDiff.Value;
+                chkWarnLowCap.Checked = snap.WarnLowCapacity.HasValue && snap.WarnLowCapacity.Value;
+
+                chkProtOv.Checked = snap.ProtOverVolt.HasValue && snap.ProtOverVolt.Value;
+                chkProtUv.Checked = snap.ProtUnderVolt.HasValue && snap.ProtUnderVolt.Value;
+                chkProtOc.Checked = snap.ProtOverCurrent.HasValue && snap.ProtOverCurrent.Value;
+                chkProtSc.Checked = snap.ProtShortCircuit.HasValue && snap.ProtShortCircuit.Value;
+                chkProtHt.Checked = snap.ProtHighTemp.HasValue && snap.ProtHighTemp.Value;
+                chkProtLt.Checked = snap.ProtUnderTemp.HasValue && snap.ProtUnderTemp.Value;
+                chkProtSys.Checked = snap.ProtSystemFault.HasValue && snap.ProtSystemFault.Value;
+                chkProtSoftStart.Checked = snap.ProtSoftStart.HasValue && snap.ProtSoftStart.Value;
+
+                UpdateAlarmProtectionVisualStyles();
+            }
+            finally
+            {
+                _isUpdatingUi = false;
+            }
+        }
+
+        private void ExportMasterReport()
+        {
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Filter = "Markdown (*.md)|*.md|CSV (*.csv)|*.csv|JSON (*.json)|*.json";
+                sfd.FileName = string.Format("BMS_MasterReport_{0:yyyyMMdd_HHmmss}.md", DateTime.Now);
+                if (sfd.ShowDialog(this) != DialogResult.OK) return;
+
+                try
+                {
+                    int baud = 9600;
+                    if (cboBaud != null && cboBaud.SelectedItem != null)
+                    {
+                        int parsedBaud;
+                        if (int.TryParse(cboBaud.SelectedItem.ToString(), out parsedBaud)) baud = parsedBaud;
+                    }
+                    string lineCfg = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8N1";
+                    string portName = (_comm != null && !string.IsNullOrEmpty(_comm.CurrentPortName))
+                        ? _comm.CurrentPortName
+                        : ((cboPort != null && cboPort.SelectedItem != null) ? cboPort.SelectedItem.ToString() : "--");
+                    string protoName = (_comm != null && _comm.ProtocolHandler != null)
+                        ? _comm.ProtocolHandler.ProtocolName
+                        : ((cboProtocol != null && cboProtocol.SelectedItem != null) ? cboProtocol.SelectedItem.ToString() : "");
+
+                    CaptureReportContext ctx = new CaptureReportContext
+                    {
+                        GeneratedAt = DateTime.Now,
+                        PortName = portName,
+                        BaudRate = baud,
+                        LineConfig = lineCfg,
+                        ProtocolName = protoName,
+                        TargetId = _comm != null ? _comm.TargetSlaveId : (byte)numSpecificId.Value,
+                        Profile = _comm != null ? _comm.MasterPollProfile : PollProfile.Standard,
+                        Snapshot = _comm != null ? _comm.GetMasterSnapshot() : new MasterTelemetrySnapshot(),
+                        Latency = _comm != null ? _comm.GetMasterLatencyStats() : new LatencyStatsSnapshot(),
+                        Records = _comm != null ? _comm.CaptureBuffer.SnapshotAll() : new CaptureRecord[0],
+                        TotalWritten = _comm != null ? _comm.CaptureBuffer.TotalWritten : 0,
+                        DroppedCount = _comm != null ? _comm.CaptureBuffer.DroppedCount : 0
+                    };
+
+                    string ext = (Path.GetExtension(sfd.FileName) ?? "").ToLowerInvariant();
+                    string content;
+                    if (ext == ".csv" || (string.IsNullOrEmpty(ext) && sfd.FilterIndex == 2))
+                    {
+                        content = CaptureReportExporter.ExportCsv(ctx);
+                    }
+                    else if (ext == ".json" || (string.IsNullOrEmpty(ext) && sfd.FilterIndex == 3))
+                    {
+                        content = CaptureReportExporter.ExportJson(ctx);
+                    }
+                    else
+                    {
+                        content = CaptureReportExporter.ExportMarkdown(ctx);
+                    }
+
+                    CaptureReportExporter.SaveToFile(sfd.FileName, content);
+                    lblStatusText.Text = "✓ 主机诊断报告已导出: " + sfd.FileName;
+                    MessageBox.Show("报告已成功导出！\n" + sfd.FileName, "导出成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("导出报告失败:\n" + ex.Message, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
         }
 
         private void Comm_OnScanPacksCompleted(object sender, List<byte> foundPacks)
@@ -2635,7 +3197,7 @@ namespace BMS_Protocol_Simulator
                 chkReplyAllIds.Checked = cfg.ReplyAllIds;
                 _comm.ReplyAllIds = cfg.ReplyAllIds;
 
-                int clampedId = Math.Max(0, Math.Min(15, cfg.SpecificId));
+                int clampedId = Math.Max(0, Math.Min(247, cfg.SpecificId));
                 numSpecificId.Value = clampedId;
                 numSpecificId.Enabled = !cfg.ReplyAllIds;
                 _comm.SpecificId = clampedId;
@@ -2729,6 +3291,7 @@ namespace BMS_Protocol_Simulator
             lblPortStatus.ForeColor = connected ? Color.Green : Color.Gray;
             cboPort.Enabled = !connected;
             cboBaud.Enabled = !connected;
+            if (cboLineFormat != null) cboLineFormat.Enabled = !connected;
             if (btnRefresh != null) btnRefresh.Enabled = !connected;
             if (!string.IsNullOrEmpty(statusMsg))
             {
@@ -2764,6 +3327,9 @@ namespace BMS_Protocol_Simulator
                 int dataBits = 8;
                 Parity parity = Parity.None;
                 StopBits stopBits = StopBits.One;
+                string lineFmt = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8N1";
+                if (string.Equals(lineFmt, "8E1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Even;
+                else if (string.Equals(lineFmt, "8O1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Odd;
 
                 if (_comm.Open(portName, baud, parity, dataBits, stopBits))
                 {
@@ -2955,6 +3521,16 @@ namespace BMS_Protocol_Simulator
                 }
 
                 UpdateAlarmProtectionVisualStyles();
+                if (_comm != null && _comm.MasterEngine != null)
+                {
+                    _comm.MasterEngine.ResetTelemetryAndStats();
+                }
+                _lastSyncedSuccessFrames = 0;
+                _lastSyncedUpdatedUtc = null;
+                if (_masterDashboard != null)
+                {
+                    _masterDashboard.ClearDisplay();
+                }
             }
             finally
             {
@@ -2986,6 +3562,7 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnLogEvent(object sender, LogEventArgs e)
         {
+            if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller) return;
             SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed || rtbLog.IsDisposed || !rtbLog.IsHandleCreated) return;
@@ -3232,6 +3809,17 @@ namespace BMS_Protocol_Simulator
                 _deviceChangeTimer = null;
             }
 
+            if (_masterUiTimer != null)
+            {
+                try
+                {
+                    _masterUiTimer.Stop();
+                    _masterUiTimer.Dispose();
+                }
+                catch { }
+                _masterUiTimer = null;
+            }
+
             if (_flashTimers != null)
             {
                 foreach (Timer tmr in _flashTimers.Values)
@@ -3270,6 +3858,9 @@ namespace BMS_Protocol_Simulator
             base.Dispose(disposing);
             if (disposing)
             {
+                if (_masterUiTimer != null) { _masterUiTimer.Stop(); _masterUiTimer.Dispose(); _masterUiTimer = null; }
+                if (_masterDashboard != null) { _masterDashboard.Dispose(); _masterDashboard = null; }
+                if (_captureGridFont != null) { _captureGridFont.Dispose(); _captureGridFont = null; }
                 if (_flagFontRegular != null) { _flagFontRegular.Dispose(); _flagFontRegular = null; }
                 if (_flagFontBold != null) { _flagFontBold.Dispose(); _flagFontBold = null; }
                 if (_uiFont85 != null) { _uiFont85.Dispose(); _uiFont85 = null; }
