@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Ports;
 using System.Text;
+using System.Threading;
 
 namespace BMS_Protocol_Simulator
 {
@@ -50,6 +52,9 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite5_ParameterValidator_H9_ConditionalCutoff", Suite5_ParameterValidator_H9_ConditionalCutoff);
             RunTest("Suite5_ParameterValidator_ProtocolBounds", Suite5_ParameterValidator_ProtocolBounds);
             RunTest("Suite5_ParameterValidator_RoundingAndLimits", Suite5_ParameterValidator_RoundingAndLimits);
+            RunTest("Suite5_NumericTextParse_InvariantAndPrecision", Suite5_NumericTextParse_InvariantAndPrecision);
+            RunTest("Suite5_RestoreNormalOperation_And_ProtectionLimitInterlock", Suite5_RestoreNormalOperation_And_ProtectionLimitInterlock);
+            RunTest("Suite5_SlaveSnapshot_ModeIsolation_And_CellDeltaAuto", Suite5_SlaveSnapshot_ModeIsolation_And_CellDeltaAuto);
 
             Console.WriteLine("--------------------------------------------------");
             Console.WriteLine("Summary: {0} passed, {1} failed", _passed, _failed);
@@ -993,21 +998,32 @@ namespace BMS_Protocol_Simulator
             string msg;
             ValidationContext ctxEnabled = new ValidationContext
             {
-                CurrentCutoffVolt = 42M,
+                CurrentCvVolt = 28.8M,
+                CurrentCutoffVolt = 42.0M,
                 IsCutoffEnabled = true,
                 ProtocolType = BmsProtocolType.PYLONTECH_ASCII,
                 WorkMode = WorkMode.SlaveSimulator
             };
-            AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 25M, ctxEnabled, out msg), "H9: CV<=Cutoff rejected when enabled");
+            AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 25.0M, ctxEnabled, out msg), "H9: CV < Cutoff rejected when enabled");
+            AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 42.0M, ctxEnabled, out msg), "H9: CV == Cutoff rejected when enabled");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 42.01M, ctxEnabled, out msg), "H9: CV > Cutoff allowed when enabled");
+
+            AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.CutoffVoltage, 30.0M, ctxEnabled, out msg), "H9: Cutoff > CV rejected when enabled");
+            AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.CutoffVoltage, 28.8M, ctxEnabled, out msg), "H9: Cutoff == CV rejected when enabled");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CutoffVoltage, 21.0M, ctxEnabled, out msg), "H9: Cutoff < CV allowed when enabled");
 
             ValidationContext ctxDisabled = new ValidationContext
             {
-                CurrentCutoffVolt = 42M,
+                CurrentCvVolt = 28.8M,
+                CurrentCutoffVolt = 42.0M,
                 IsCutoffEnabled = false,
                 ProtocolType = BmsProtocolType.CVTE,
                 WorkMode = WorkMode.SlaveSimulator
             };
-            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 28.8M, ctxDisabled, out msg), "H9: CV<=Cutoff allowed when Cutoff disabled");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 28.8M, ctxDisabled, out msg), "H9: CV < Cutoff allowed when Cutoff disabled (CVTE 24V)");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CutoffVoltage, 42.0M, ctxDisabled, out msg), "H9: Cutoff > CV allowed when Cutoff disabled (CVTE 24V)");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CVVoltage, 42.0M, ctxDisabled, out msg), "H9: CV == Cutoff allowed when Cutoff disabled");
+            AssertTrue(ParameterValidator.ValidateNumericValue(NumericParamKind.CutoffVoltage, 28.8M, ctxDisabled, out msg), "H9: Cutoff == CV allowed when Cutoff disabled");
         }
 
         private static void Suite5_ParameterValidator_ProtocolBounds()
@@ -1054,6 +1070,332 @@ namespace BMS_Protocol_Simulator
             AssertFalse(canChg, "ProtOV disables chg");
             AssertDoubleEqual(0.0, effChg, 0.001, "Effective Chg 0A under ProtOV");
             AssertDoubleEqual(80.0, effDis, 0.001, "Effective Dis 80A under ProtOV");
+        }
+
+        private static void Suite5_NumericTextParse_InvariantAndPrecision()
+        {
+            CultureInfo originalCulture = Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                decimal parsed;
+                string msg;
+
+                // 1. Dot-decimal culture (en-US): invariant & strict rejection of grouped/invalid inputs
+                Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+
+                AssertTrue(ParameterValidator.TryParseNumericText("53.129", 2, out parsed), "en-US: Parse 53.129");
+                AssertEqual(53.13M, parsed, "en-US: 53.129 rounded to 53.13M");
+
+                AssertTrue(ParameterValidator.TryParseNumericText("0.004", 2, out parsed), "en-US: Parse 0.004");
+                AssertEqual(0.00M, parsed, "en-US: 0.004 rounded to 0.00M");
+                AssertFalse(ParameterValidator.ValidateNumericValue(NumericParamKind.Voltage, parsed, null, out msg), "en-US: 0.00M rejected by Voltage validation");
+
+                AssertTrue(ParameterValidator.TryParseNumericText(" 28.80 ", 2, out parsed), "en-US: Parse trimmed 28.80");
+                AssertEqual(28.80M, parsed, "en-US: Trimmed 28.80 value");
+
+                AssertFalse(ParameterValidator.TryParseNumericText("12,34", 2, out parsed), "en-US: Reject comma-grouped 12,34");
+                AssertFalse(ParameterValidator.TryParseNumericText("1,234", 2, out parsed), "en-US: Reject thousands comma 1,234");
+                AssertFalse(ParameterValidator.TryParseNumericText("1,234.56", 2, out parsed), "en-US: Reject mixed grouping 1,234.56");
+                AssertFalse(ParameterValidator.TryParseNumericText("abc", 2, out parsed), "en-US: Reject non-numeric abc");
+                AssertFalse(ParameterValidator.TryParseNumericText("", 2, out parsed), "en-US: Reject empty string");
+                AssertFalse(ParameterValidator.TryParseNumericText(null, 2, out parsed), "en-US: Reject null string");
+                AssertFalse(ParameterValidator.TryParseNumericText("99999999999999999999999999999999", 2, out parsed), "en-US: Reject decimal overflow string");
+
+                // 2. Comma-decimal culture (de-DE): fallback branch parses comma decimal, InvariantCulture still accepts dot decimal, mixed rejected
+                Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+
+                AssertTrue(ParameterValidator.TryParseNumericText("12,34", 2, out parsed), "de-DE: Parse comma-decimal 12,34");
+                AssertEqual(12.34M, parsed, "de-DE: 12,34 parsed as 12.34M (not 1234M)");
+
+                AssertTrue(ParameterValidator.TryParseNumericText("53.129", 2, out parsed), "de-DE: Parse dot-decimal 53.129 via InvariantCulture");
+                AssertEqual(53.13M, parsed, "de-DE: 53.129 rounded to 53.13M");
+
+                AssertFalse(ParameterValidator.TryParseNumericText("1,234.56", 2, out parsed), "de-DE: Reject mixed grouping 1,234.56");
+            }
+            finally
+            {
+                Thread.CurrentThread.CurrentCulture = originalCulture;
+            }
+        }
+
+        private static void Suite5_RestoreNormalOperation_And_ProtectionLimitInterlock()
+        {
+            BmsDataModel model = new BmsDataModel();
+
+            // 1. RestoreNormalOperation clears all Warn*/Prot* and restores enables + limits
+            model.WarnSingleOverVolt = true;
+            model.WarnVoltDiff = true;
+            model.WarnLowCapacity = true;
+            model.ProtOverVolt = true;
+            model.ProtUnderVolt = true;
+            model.ProtSystemFault = true;
+            model.StatusChargeEnable = false;
+            model.StatusDischargeEnable = false;
+            model.MaxChargeCurrent = 0.0;
+            model.MaxDischargeCurrent = 0.0;
+
+            model.RestoreNormalOperation(45.0, 60.0);
+            AssertFalse(model.HasWarning, "RestoreNormalOperation clears warnings");
+            AssertFalse(model.HasProtection, "RestoreNormalOperation clears protections");
+            AssertTrue(model.StatusChargeEnable, "RestoreNormalOperation restores StatusChargeEnable");
+            AssertTrue(model.StatusDischargeEnable, "RestoreNormalOperation restores StatusDischargeEnable");
+            AssertDoubleEqual(45.0, model.MaxChargeCurrent, 0.001, "RestoreNormalOperation sets MaxChargeCurrent=45");
+            AssertDoubleEqual(60.0, model.MaxDischargeCurrent, 0.001, "RestoreNormalOperation sets MaxDischargeCurrent=60");
+
+            // Non-positive args fallback to 100.0
+            model.ProtOverCurrent = true;
+            model.StatusChargeEnable = false;
+            model.StatusDischargeEnable = false;
+            model.RestoreNormalOperation(0.0, -10.0);
+            AssertFalse(model.HasProtection, "RestoreNormalOperation fallback clears ProtOverCurrent");
+            AssertTrue(model.StatusChargeEnable && model.StatusDischargeEnable, "RestoreNormalOperation fallback restores enables");
+            AssertDoubleEqual(100.0, model.MaxChargeCurrent, 0.001, "RestoreNormalOperation <=0 chg falls back to 100");
+            AssertDoubleEqual(100.0, model.MaxDischargeCurrent, 0.001, "RestoreNormalOperation <=0 dis falls back to 100");
+
+            // 2. ApplyConfiguredCurrentLimit 4 scenarios + protocol verification
+            bool autoEnabled;
+            double effectiveLimit;
+            CvteModbusHandler cvte = new CvteModbusHandler();
+            PylontechAsciiHandler pylon = new PylontechAsciiHandler();
+            string rtn, lenField, info;
+
+            // Scenario 1: No protection & enable ON -> returns false, sets limit, autoEnabled == false
+            bool blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, true, 45.0, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 1: chg not blocked");
+            AssertFalse(autoEnabled, "Scenario 1: autoEnabled false when already enabled");
+            AssertDoubleEqual(45.0, effectiveLimit, 0.001, "Scenario 1: effectiveLimit=45");
+            AssertDoubleEqual(45.0, model.MaxChargeCurrent, 0.001, "Scenario 1: model.MaxChargeCurrent=45");
+
+            // Scenario 2: No protection & manually disabled -> autoEnabled == true, restores enable
+            model.StatusChargeEnable = false;
+            model.MaxChargeCurrent = 0.0;
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, true, 52.5, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 2: chg not blocked");
+            AssertTrue(autoEnabled, "Scenario 2: autoEnabled true");
+            AssertTrue(model.StatusChargeEnable, "Scenario 2: StatusChargeEnable auto-restored");
+            AssertDoubleEqual(52.5, effectiveLimit, 0.001, "Scenario 2: effectiveLimit=52.5");
+            AssertDoubleEqual(52.5, model.MaxChargeCurrent, 0.001, "Scenario 2: model.MaxChargeCurrent=52.5");
+
+            model.StatusDischargeEnable = false;
+            model.MaxDischargeCurrent = 0.0;
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, false, 60.0, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 2: dis not blocked");
+            AssertTrue(autoEnabled, "Scenario 2: dis autoEnabled true");
+            AssertTrue(model.StatusDischargeEnable, "Scenario 2: StatusDischargeEnable auto-restored");
+            AssertDoubleEqual(60.0, effectiveLimit, 0.001, "Scenario 2: dis effectiveLimit=60");
+
+            // Scenario 3a: ProtOverVolt blocks charge (returns true, limit=0, preserves StatusChargeEnable) but allows discharge
+            model.ProtOverVolt = true;
+            model.StatusChargeEnable = true;
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, true, 40.0, out autoEnabled, out effectiveLimit);
+            AssertTrue(blocked, "Scenario 3a: ProtOV blocks chg");
+            AssertFalse(autoEnabled, "Scenario 3a: autoEnabled false under ProtOV");
+            AssertDoubleEqual(0.0, effectiveLimit, 0.001, "Scenario 3a: chg effectiveLimit=0");
+            AssertDoubleEqual(0.0, model.MaxChargeCurrent, 0.001, "Scenario 3a: model.MaxChargeCurrent=0");
+            AssertTrue(model.StatusChargeEnable, "Scenario 3a: StatusChargeEnable=true preserved");
+
+            model.StatusChargeEnable = false;
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, true, 40.0, out autoEnabled, out effectiveLimit);
+            AssertTrue(blocked, "Scenario 3a: ProtOV blocks chg with StatusChargeEnable=false");
+            AssertFalse(model.StatusChargeEnable, "Scenario 3a: StatusChargeEnable=false preserved");
+
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, false, 60.0, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 3a: ProtOV allows dis");
+            AssertDoubleEqual(60.0, effectiveLimit, 0.001, "Scenario 3a: dis effectiveLimit=60 under ProtOV");
+
+            // Verify real protocol wire output under ProtOverVolt: CVTE 0x0029 == 0, Pylon 63H chg==0000 & dis==0258 & bit7==0
+            byte[] cvte0029Prot = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0029, 1), model, 1);
+            AssertEqual((ushort)0, ReadBeU16(cvte0029Prot, 3), "CVTE 0x0029 stays 0A under ProtOverVolt");
+            byte[] pylon63ProtOv = InvokeSlaveQuery(pylon, BuildPylonFrame("200246630000"), model, 2);
+            GetPylonField(pylon63ProtOv, out rtn, out lenField, out info);
+            AssertEqual("0000", info.Substring(8, 4), "Pylon 63H MaxChgI=0000 under ProtOverVolt");
+            AssertEqual("0258", info.Substring(12, 4), "Pylon 63H MaxDisI=0258 (60.0A) under ProtOverVolt");
+            AssertEqual("40", info.Substring(16, 2), "Pylon 63H Status=0x40 (ChgEnable=0, DisEnable=1)");
+
+            // Scenario 3b: ProtUnderVolt blocks discharge (returns true, limit=0, preserves StatusDischargeEnable) but allows charge
+            model.ProtOverVolt = false;
+            model.ProtUnderVolt = true;
+            model.StatusChargeEnable = true;
+            model.StatusDischargeEnable = true;
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, false, 50.0, out autoEnabled, out effectiveLimit);
+            AssertTrue(blocked, "Scenario 3b: ProtUV blocks dis");
+            AssertFalse(autoEnabled, "Scenario 3b: autoEnabled false under ProtUV");
+            AssertDoubleEqual(0.0, effectiveLimit, 0.001, "Scenario 3b: dis effectiveLimit=0");
+            AssertDoubleEqual(0.0, model.MaxDischargeCurrent, 0.001, "Scenario 3b: model.MaxDischargeCurrent=0");
+            AssertTrue(model.StatusDischargeEnable, "Scenario 3b: StatusDischargeEnable preserved");
+
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, true, 45.0, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 3b: ProtUV allows chg");
+            AssertDoubleEqual(45.0, effectiveLimit, 0.001, "Scenario 3b: chg effectiveLimit=45 under ProtUV");
+
+            byte[] pylon63ProtUv = InvokeSlaveQuery(pylon, BuildPylonFrame("200246630000"), model, 2);
+            GetPylonField(pylon63ProtUv, out rtn, out lenField, out info);
+            AssertEqual("01C2", info.Substring(8, 4), "Pylon 63H MaxChgI=01C2 (45.0A) under ProtUnderVolt");
+            AssertEqual("0000", info.Substring(12, 4), "Pylon 63H MaxDisI=0000 under ProtUnderVolt");
+            AssertEqual("80", info.Substring(16, 2), "Pylon 63H Status=0x80 (ChgEnable=1, DisEnable=0)");
+
+            // Scenario 4: Requesting 0.0 under protection returns false
+            blocked = ParameterValidator.ApplyConfiguredCurrentLimit(model, false, 0.0, out autoEnabled, out effectiveLimit);
+            AssertFalse(blocked, "Scenario 4: requesting 0.0 under protection returns false");
+            AssertFalse(autoEnabled, "Scenario 4: autoEnabled false");
+            AssertDoubleEqual(0.0, effectiveLimit, 0.001, "Scenario 4: effectiveLimit=0");
+            AssertDoubleEqual(0.0, model.MaxDischargeCurrent, 0.001, "Scenario 4: model.MaxDischargeCurrent=0");
+
+            // Restore and verify CVTE 0x0029 recovers 45.00A -> 4500 (0x1194)
+            model.RestoreNormalOperation(45.0, 60.0);
+            byte[] cvte0029Norm = InvokeSlaveQuery(cvte, BuildModbusRead(1, 0x03, 0x0029, 1), model, 1);
+            AssertEqual((ushort)4500, ReadBeU16(cvte0029Norm, 3), "CVTE 0x0029 recovers 45.00A after RestoreNormalOperation");
+        }
+
+        private static void Suite5_SlaveSnapshot_ModeIsolation_And_CellDeltaAuto()
+        {
+            // 1. AC-04: 38-field CaptureSnapshot / Pollute / RestoreSnapshot exact round-trip
+            BmsDataModel model = new BmsDataModel();
+            model.ApplyProfile("3KU");
+            model.CellCount = 15;
+            model.CellImbalanceMv = 150;
+
+            model.Voltage = 49.35;
+            model.Current = -12.45;
+            model.Temperature = 33.7;
+            model.SOC = 64.5;
+            model.SOH = 92.3;
+            model.RemainingCapacity = 77.25;
+            model.FullCapacity = 120.5;
+            model.MaxChargeCurrent = 35.6;
+            model.MaxDischargeCurrent = 55.8;
+            model.CVVoltage = 52.45;
+            model.CutoffVoltage = 40.15;
+            model.CycleCount = 123;
+
+            model.StatusChargeEnable = false;
+            model.StatusDischargeEnable = false;
+            model.StatusForceCharge = true;
+            model.StatusFullCharge = true;
+            model.StatusBalancing = true;
+            model.StatusSleep = true;
+
+            model.WarnSingleOverVolt = true;
+            model.WarnSingleUnderVolt = true;
+            model.WarnGlobalOverVolt = true;
+            model.WarnGlobalUnderVolt = true;
+            model.WarnOverCurrent = true;
+            model.WarnHighTemp = true;
+            model.WarnLowTemp = true;
+            model.WarnVoltDiff = true;
+            model.WarnLowCapacity = true;
+
+            model.ProtOverVolt = true;
+            model.ProtUnderVolt = true;
+            model.ProtOverCurrent = true;
+            model.ProtShortCircuit = true;
+            model.ProtHighTemp = true;
+            model.ProtUnderTemp = true;
+            model.ProtSystemFault = true;
+            model.ProtSoftStart = true;
+
+            BmsSlaveSnapshot snap = model.CaptureSnapshot();
+
+            // Simulate MasterPoller overwriting every field
+            model.ApplyProfile("6KU");
+            model.CellCount = 8;
+            model.CellImbalanceMv = 300;
+            model.Voltage = 58.11;
+            model.Current = 22.22;
+            model.Temperature = -5.5;
+            model.SOC = 11.1;
+            model.SOH = 88.8;
+            model.RemainingCapacity = 12.34;
+            model.FullCapacity = 200.0;
+            model.MaxChargeCurrent = 99.9;
+            model.MaxDischargeCurrent = 88.8;
+            model.CVVoltage = 57.6;
+            model.CutoffVoltage = 43.2;
+            model.CycleCount = 999;
+
+            model.RestoreSnapshot(null); // Safe no-op
+            AssertEqual("6KU", model.ActiveProfileName, "RestoreSnapshot(null) leaves polluted state untouched");
+
+            model.RestoreSnapshot(snap);
+
+            AssertEqual("3KU", model.ActiveProfileName, "Snap ActiveProfileName");
+            AssertEqual(15, model.CellCount, "Snap CellCount");
+            AssertEqual(150, model.CellImbalanceMv, "Snap CellImbalanceMv");
+
+            AssertDoubleEqual(49.35, model.Voltage, 0.0001, "Snap Voltage");
+            AssertDoubleEqual(-12.45, model.Current, 0.0001, "Snap Current");
+            AssertDoubleEqual(33.7, model.Temperature, 0.0001, "Snap Temperature");
+            AssertDoubleEqual(64.5, model.SOC, 0.0001, "Snap SOC");
+            AssertDoubleEqual(92.3, model.SOH, 0.0001, "Snap SOH");
+            AssertDoubleEqual(77.25, model.RemainingCapacity, 0.0001, "Snap RemainingCapacity");
+            AssertDoubleEqual(120.5, model.FullCapacity, 0.0001, "Snap FullCapacity");
+            AssertDoubleEqual(35.6, model.MaxChargeCurrent, 0.0001, "Snap MaxChargeCurrent");
+            AssertDoubleEqual(55.8, model.MaxDischargeCurrent, 0.0001, "Snap MaxDischargeCurrent");
+            AssertDoubleEqual(52.45, model.CVVoltage, 0.0001, "Snap CVVoltage");
+            AssertDoubleEqual(40.15, model.CutoffVoltage, 0.0001, "Snap CutoffVoltage");
+            AssertEqual(123, model.CycleCount, "Snap CycleCount");
+
+            AssertFalse(model.StatusChargeEnable, "Snap StatusChargeEnable");
+            AssertFalse(model.StatusDischargeEnable, "Snap StatusDischargeEnable");
+            AssertTrue(model.StatusForceCharge, "Snap StatusForceCharge");
+            AssertTrue(model.StatusFullCharge, "Snap StatusFullCharge");
+            AssertTrue(model.StatusBalancing, "Snap StatusBalancing");
+            AssertTrue(model.StatusSleep, "Snap StatusSleep");
+
+            AssertTrue(model.WarnSingleOverVolt, "Snap WarnSingleOverVolt");
+            AssertTrue(model.WarnSingleUnderVolt, "Snap WarnSingleUnderVolt");
+            AssertTrue(model.WarnGlobalOverVolt, "Snap WarnGlobalOverVolt");
+            AssertTrue(model.WarnGlobalUnderVolt, "Snap WarnGlobalUnderVolt");
+            AssertTrue(model.WarnOverCurrent, "Snap WarnOverCurrent");
+            AssertTrue(model.WarnHighTemp, "Snap WarnHighTemp");
+            AssertTrue(model.WarnLowTemp, "Snap WarnLowTemp");
+            AssertTrue(model.WarnVoltDiff, "Snap WarnVoltDiff");
+            AssertTrue(model.WarnLowCapacity, "Snap WarnLowCapacity");
+
+            AssertTrue(model.ProtOverVolt, "Snap ProtOverVolt");
+            AssertTrue(model.ProtUnderVolt, "Snap ProtUnderVolt");
+            AssertTrue(model.ProtOverCurrent, "Snap ProtOverCurrent");
+            AssertTrue(model.ProtShortCircuit, "Snap ProtShortCircuit");
+            AssertTrue(model.ProtHighTemp, "Snap ProtHighTemp");
+            AssertTrue(model.ProtUnderTemp, "Snap ProtUnderTemp");
+            AssertTrue(model.ProtSystemFault, "Snap ProtSystemFault");
+            AssertTrue(model.ProtSoftStart, "Snap ProtSoftStart");
+
+            // 2. D-C05: CellImbalanceMv auto-delta switching invariant
+            BmsDataModel cellModel = new BmsDataModel();
+            cellModel.ApplyProfile("6KU");
+            cellModel.Voltage = 52.80; // 52800 / 16 = 3300 mV avg
+            cellModel.CellCount = 16;
+            cellModel.CellImbalanceMv = 0;
+
+            ushort maxMv, minMv;
+            cellModel.WarnVoltDiff = false;
+            ushort c0 = cellModel.GetCellMillivolts(0, 16, out maxMv, out minMv);
+            ushort c1 = cellModel.GetCellMillivolts(1, 16, out maxMv, out minMv);
+            AssertEqual((ushort)3310, c0, "D-C05 auto normal cell0=3310");
+            AssertEqual((ushort)3290, c1, "D-C05 auto normal cell1=3290");
+            AssertEqual(20, maxMv - minMv, "D-C05 auto normal delta=20mV");
+
+            cellModel.WarnVoltDiff = true;
+            c0 = cellModel.GetCellMillivolts(0, 16, out maxMv, out minMv);
+            c1 = cellModel.GetCellMillivolts(1, 16, out maxMv, out minMv);
+            AssertEqual((ushort)3420, c0, "D-C05 auto WarnVoltDiff cell0=3420");
+            AssertEqual((ushort)3180, c1, "D-C05 auto WarnVoltDiff cell1=3180");
+            AssertEqual(240, maxMv - minMv, "D-C05 auto WarnVoltDiff delta=240mV");
+
+            // Manual override 20mV suppresses auto 240mV even while WarnVoltDiff==true
+            cellModel.CellImbalanceMv = 20;
+            cellModel.GetCellMillivolts(0, 16, out maxMv, out minMv);
+            AssertEqual(20, maxMv - minMv, "D-C05 manual 20mV overrides WarnVoltDiff");
+
+            // Switch back to auto (0) restores 240mV while WarnVoltDiff==true
+            cellModel.CellImbalanceMv = 0;
+            cellModel.GetCellMillivolts(0, 16, out maxMv, out minMv);
+            AssertEqual(240, maxMv - minMv, "D-C05 return to auto=0 restores 240mV under WarnVoltDiff");
+
+            cellModel.WarnVoltDiff = false;
+            cellModel.GetCellMillivolts(0, 16, out maxMv, out minMv);
+            AssertEqual(20, maxMv - minMv, "D-C05 auto=0 returns to 20mV when WarnVoltDiff cleared");
         }
 
         private static string GetPylonField(byte[] frame, out string rtn, out string lenField, out string info)

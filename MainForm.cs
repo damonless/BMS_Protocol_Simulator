@@ -88,6 +88,9 @@ namespace BMS_Protocol_Simulator
         private Label lblFound;
         private Button btnCancel;
         private bool _isCompleted = false;
+        private Font _fontRegular;
+        private Font _fontTitle;
+        private Font _fontSmall;
 
         public ScanProgressDialog(SerialCommManager comm)
         {
@@ -110,7 +113,10 @@ namespace BMS_Protocol_Simulator
             this.MaximizeBox = false;
             this.MinimizeBox = false;
             this.ShowInTaskbar = false;
-            this.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            _fontRegular = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            _fontTitle = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
+            _fontSmall = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+            this.Font = _fontRegular;
             this.BackColor = Color.White;
 
             try
@@ -123,7 +129,7 @@ namespace BMS_Protocol_Simulator
             Label lblTitle = new Label
             {
                 Text = "正在扫描总线在线电池包...",
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+                Font = _fontTitle,
                 ForeColor = Color.FromArgb(30, 41, 59),
                 Location = new Point(22, 16),
                 AutoSize = true
@@ -132,7 +138,7 @@ namespace BMS_Protocol_Simulator
             lblCurrent = new Label
             {
                 Text = "准备扫描 (ID 1 ~ 15, 0)...",
-                Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular),
+                Font = _fontSmall,
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Location = new Point(22, 40),
                 Size = new Size(346, 18),
@@ -152,7 +158,7 @@ namespace BMS_Protocol_Simulator
             lblFound = new Label
             {
                 Text = "已发现从机: 暂无",
-                Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular),
+                Font = _fontSmall,
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Location = new Point(22, 98),
                 AutoSize = true
@@ -161,7 +167,7 @@ namespace BMS_Protocol_Simulator
             btnCancel = new Button
             {
                 Text = "取消",
-                Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular),
+                Font = _fontRegular,
                 Size = new Size(78, 28),
                 Location = new Point(290, 92),
                 UseVisualStyleBackColor = true
@@ -250,11 +256,23 @@ namespace BMS_Protocol_Simulator
             }
             base.OnFormClosing(e);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                if (_fontRegular != null) { _fontRegular.Dispose(); _fontRegular = null; }
+                if (_fontTitle != null) { _fontTitle.Dispose(); _fontTitle = null; }
+                if (_fontSmall != null) { _fontSmall.Dispose(); _fontSmall = null; }
+            }
+        }
     }
 
     // ── 报文深度解剖弹窗 (双击实时监视器任意报文行触发) ──
     public class FrameInspectorDialog : Form
     {
+        private Font _uiFont;
         private Font _rtbFont;
 
         public FrameInspectorDialog(string reportText)
@@ -262,7 +280,8 @@ namespace BMS_Protocol_Simulator
             this.Text = "报文深度解剖器 (Frame Anatomy Inspector)";
             this.MinimumSize = new Size(680, 420);
             this.StartPosition = FormStartPosition.CenterParent;
-            this.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            _uiFont = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            this.Font = _uiFont;
             this.MinimizeBox = false;
             this.KeyPreview = true;
 
@@ -351,14 +370,14 @@ namespace BMS_Protocol_Simulator
             AdjustDialogSizeToContent(rtb, pnlBody, pnlBottom);
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        protected override void Dispose(bool disposing)
         {
-            if (_rtbFont != null)
+            base.Dispose(disposing);
+            if (disposing)
             {
-                _rtbFont.Dispose();
-                _rtbFont = null;
+                if (_uiFont != null) { _uiFont.Dispose(); _uiFont = null; }
+                if (_rtbFont != null) { _rtbFont.Dispose(); _rtbFont = null; }
             }
-            base.OnFormClosed(e);
         }
 
         private void AdjustDialogSizeToContent(RichTextBox rtb, Panel pnlBody, Panel pnlBottom)
@@ -522,6 +541,9 @@ namespace BMS_Protocol_Simulator
         // 用户主动配置的最大充放电电流记忆缓存
         private double _userConfiguredMaxChgI = 100.0;
         private double _userConfiguredMaxDisI = 100.0;
+        private BmsSlaveSnapshot _slaveModelSnapshot = null;
+        private double _savedSlaveMaxChgI = 100.0;
+        private double _savedSlaveMaxDisI = 100.0;
 
         // ── 监视器控件 ──
         private RichTextBox rtbLog;
@@ -541,12 +563,18 @@ namespace BMS_Protocol_Simulator
 
         private Font _flagFontRegular;
         private Font _flagFontBold;
+        private Font _uiFont85;
+        private Font _uiFont8;
+        private Font _logFont;
         private Timer _deviceChangeTimer;
 
         private bool _isUpdatingUi = false;
         private bool _isConfigInitialized = false;
         private bool _hasMasterTelemetryReceived = false;
         private int _persistedProtocolIndex = 0;
+        private double _splitterRatio = 0.52;
+        private bool _splitterInitialized = false;
+        private bool _isProgrammaticSplitterMove = false;
 
         private void SafeBeginInvoke(Action action)
         {
@@ -566,6 +594,9 @@ namespace BMS_Protocol_Simulator
 
             _flagFontRegular = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
             _flagFontBold = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+            _uiFont85 = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+            _uiFont8 = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular);
+            _logFont = new Font("Consolas", 9F, FontStyle.Regular);
 
             _deviceChangeTimer = new Timer { Interval = 250 };
             _deviceChangeTimer.Tick += DeviceChangeTimer_Tick;
@@ -594,7 +625,7 @@ namespace BMS_Protocol_Simulator
             this.Text = "BMS 协议仿真工具 V1.1";
             this.Size = new Size(1200, 740);
             this.MinimumSize = new Size(1060, 640);
-            this.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            this.Font = _flagFontRegular;
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = SystemColors.Control;
 
@@ -633,7 +664,7 @@ namespace BMS_Protocol_Simulator
             GroupBox gbTop = new GroupBox();
             gbTop.Text = "通信链路与协议设定";
             gbTop.Dock = DockStyle.Fill;
-            gbTop.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            gbTop.Font = _flagFontRegular;
 
             TableLayoutPanel tlpTop = new TableLayoutPanel();
             tlpTop.Dock = DockStyle.Fill;
@@ -795,16 +826,29 @@ namespace BMS_Protocol_Simulator
             lblCellDelta = new Label { Text = "压差:", AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
             flpTopRow2.Controls.Add(lblCellDelta);
 
-            cboCellDelta = new ComboBox { Width = 76, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 4, 0) };
-            cboCellDelta.Items.AddRange(new object[] { "20mV", "50mV", "150mV", "300mV" });
+            cboCellDelta = new ComboBox { Width = 124, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 4, 0) };
+            cboCellDelta.Items.AddRange(new object[] { "自动(20/240mV)", "20mV", "50mV", "150mV", "300mV" });
             cboCellDelta.SelectedIndex = 0;
             cboCellDelta.SelectedIndexChanged += delegate(object s, EventArgs e) {
-                int deltaMv = 20;
-                if (cboCellDelta.SelectedIndex == 1) deltaMv = 50;
-                else if (cboCellDelta.SelectedIndex == 2) deltaMv = 150;
-                else if (cboCellDelta.SelectedIndex == 3) deltaMv = 300;
+                if (_isUpdatingUi) return;
+                int deltaMv = 0;
+                switch (cboCellDelta.SelectedIndex)
+                {
+                    case 1: deltaMv = 20; break;
+                    case 2: deltaMv = 50; break;
+                    case 3: deltaMv = 150; break;
+                    case 4: deltaMv = 300; break;
+                    default: deltaMv = 0; break;
+                }
                 lock (_model.SyncRoot) { _model.CellImbalanceMv = deltaMv; }
-                lblStatusText.Text = string.Format("单芯压差已设为 {0}mV", deltaMv);
+                if (deltaMv == 0)
+                {
+                    lblStatusText.Text = "单芯压差已设为 自动(常态20mV / 压差告警自动注入240mV)";
+                }
+                else
+                {
+                    lblStatusText.Text = string.Format("单芯压差已设为 {0}mV", deltaMv);
+                }
             };
             flpTopRow2.Controls.Add(cboCellDelta);
 
@@ -885,6 +929,15 @@ namespace BMS_Protocol_Simulator
             splitMain.Orientation = Orientation.Vertical;
             splitMain.SplitterWidth = 8;
             splitMain.BackColor = SystemColors.Control;
+            splitMain.SplitterMoved += delegate(object s, SplitterEventArgs e) {
+                if (_splitterInitialized && !_isProgrammaticSplitterMove &&
+                    this.WindowState != FormWindowState.Minimized &&
+                    splitMain.Width > (splitMain.Panel1MinSize + splitMain.Panel2MinSize + 20))
+                {
+                    double ratio = (double)splitMain.SplitterDistance / splitMain.Width;
+                    _splitterRatio = Math.Max(0.10, Math.Min(0.90, ratio));
+                }
+            };
             mainLayout.Controls.Add(splitMain, 0, 1);
 
             // ── 左半区：TabControl 参数与位设定 ──
@@ -1091,7 +1144,7 @@ namespace BMS_Protocol_Simulator
                 AutoSize = true,
                 Checked = false,
                 Margin = new Padding(4, 5, 4, 2),
-                Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular)
+                Font = _flagFontRegular
             };
             chkAutoAdapt.CheckedChanged += delegate(object s, EventArgs e) {
                 _comm.AutoAdaptEnabled = chkAutoAdapt.Checked;
@@ -1109,7 +1162,7 @@ namespace BMS_Protocol_Simulator
                 Text = "按 Enter 或失焦自动生效",
                 AutoSize = true,
                 ForeColor = Color.DimGray,
-                Font = new Font("Microsoft YaHei UI", 8.5f),
+                Font = _uiFont85,
                 Margin = new Padding(6, 6, 2, 2)
             };
             lblHint.MouseDown += onBlankMouseDown;
@@ -1216,27 +1269,41 @@ namespace BMS_Protocol_Simulator
             return num;
         }
 
+        private static string FormatNumericValue(decimal val, int decimalPlaces)
+        {
+            string fmt = (decimalPlaces > 0) ? ("F" + decimalPlaces.ToString(CultureInfo.InvariantCulture)) : "F0";
+            return val.ToString(fmt, CultureInfo.InvariantCulture);
+        }
+
         private void RollbackNumeric(NumericUpDown num)
         {
             if (num == null) return;
             _isUpdatingUi = true;
-            decimal committed = _committedValues.ContainsKey(num) ? _committedValues[num] : num.Value;
-            num.Value = committed;
-            TextBox tb = GetInnerTextBox(num);
-            if (tb != null)
+            try
             {
-                if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && !_hasMasterTelemetryReceived)
+                decimal committed = _committedValues.ContainsKey(num) ? _committedValues[num] : num.Value;
+                decimal rounded = ParameterValidator.RoundToPrecision(committed, num.DecimalPlaces);
+                decimal clamped = Math.Max(num.Minimum, Math.Min(num.Maximum, rounded));
+                num.Value = clamped;
+                TextBox tb = GetInnerTextBox(num);
+                if (tb != null)
                 {
-                    tb.Text = "";
+                    if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && !_hasMasterTelemetryReceived)
+                    {
+                        tb.Text = "";
+                    }
+                    else
+                    {
+                        tb.Text = FormatNumericValue(clamped, num.DecimalPlaces);
+                    }
+                    tb.SelectionLength = 0;
                 }
-                else
-                {
-                    tb.Text = (num.DecimalPlaces > 0) ? committed.ToString("F" + num.DecimalPlaces) : committed.ToString("F0");
-                }
-                tb.SelectionLength = 0;
+                _isDirty[num] = false;
             }
-            _isDirty[num] = false;
-            _isUpdatingUi = false;
+            finally
+            {
+                _isUpdatingUi = false;
+            }
         }
 
         private void CancelAndRollbackCurrentEdit()
@@ -1266,154 +1333,99 @@ namespace BMS_Protocol_Simulator
             }
         }
 
+        private bool TryGetNumericParamKind(NumericUpDown num, out NumericParamKind kind)
+        {
+            if (num == numVoltage) { kind = NumericParamKind.Voltage; return true; }
+            if (num == numCurrent) { kind = NumericParamKind.Current; return true; }
+            if (num == numTemp) { kind = NumericParamKind.Temperature; return true; }
+            if (num == numSoc) { kind = NumericParamKind.SOC; return true; }
+            if (num == numSoh) { kind = NumericParamKind.SOH; return true; }
+            if (num == numRemCap) { kind = NumericParamKind.RemainingCapacity; return true; }
+            if (num == numFullCap) { kind = NumericParamKind.FullCapacity; return true; }
+            if (num == numMaxChgI) { kind = NumericParamKind.MaxChargeCurrent; return true; }
+            if (num == numMaxDisI) { kind = NumericParamKind.MaxDischargeCurrent; return true; }
+            if (num == numCvVolt) { kind = NumericParamKind.CVVoltage; return true; }
+            if (num == numCutoffVolt) { kind = NumericParamKind.CutoffVoltage; return true; }
+            if (num == numCycleCount) { kind = NumericParamKind.CycleCount; return true; }
+            kind = NumericParamKind.Voltage;
+            return false;
+        }
+
+        private BmsProtocolType GetSelectedProtocolType()
+        {
+            int protIdx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+            switch (protIdx)
+            {
+                case 1: return BmsProtocolType.GROWATT_MODBUS;
+                case 2: return BmsProtocolType.VOLTRONIC_MODBUS;
+                case 3: return BmsProtocolType.PYLONTECH_ASCII;
+                case 4: return BmsProtocolType.LIB_MODBUS;
+                case 5: return BmsProtocolType.JBD;
+                default: return BmsProtocolType.CVTE;
+            }
+        }
+
         // ── 参数非法边界拦截校验 ──
         private bool ValidateNumeric(NumericUpDown num, decimal value, out string message)
         {
             message = string.Empty;
+            NumericParamKind kind;
+            if (!TryGetNumericParamKind(num, out kind)) return true;
 
-            if (num == numRemCap)
-            {
-                decimal currentFull = _committedValues.ContainsKey(numFullCap) ? _committedValues[numFullCap] : numFullCap.Value;
-                if (value > currentFull)
-                {
-                    message = string.Format("非法输入: 剩余容量 ({0}Ah) 不能大于满充总容量 ({1}Ah)！", value, currentFull);
-                    return false;
-                }
-            }
-            else if (num == numFullCap)
-            {
-                if (value <= 0)
-                {
-                    message = "非法输入: 满充总容量必须大于 0Ah！";
-                    return false;
-                }
-                decimal currentRem = _committedValues.ContainsKey(numRemCap) ? _committedValues[numRemCap] : numRemCap.Value;
-                if (value < currentRem)
-                {
-                    message = string.Format("非法输入: 满充总容量 ({0}Ah) 不能小于当前剩余容量 ({1}Ah)！", value, currentRem);
-                    return false;
-                }
-            }
-            else if (num == numSoc)
-            {
-                if (value < 0 || value > 100)
-                {
-                    message = "非法输入: SOC 百分比必须在 0% ~ 100% 之间！";
-                    return false;
-                }
-            }
-            else if (num == numSoh)
-            {
-                if (value < 0 || value > 100)
-                {
-                    message = "非法输入: SOH 健康度必须在 0% ~ 100% 之间！";
-                    return false;
-                }
-            }
-            else if (num == numVoltage)
-            {
-                if (value <= 0)
-                {
-                    message = "非法输入: 电池总电压必须大于 0V！";
-                    return false;
-                }
-            }
-            else if (num == numCvVolt)
-            {
-                if (value <= 10)
-                {
-                    message = "非法输入: CV 恒压充电点必须大于 10V！";
-                    return false;
-                }
-            }
-            else if (num == numCutoffVolt)
-            {
-                if (value <= 0)
-                {
-                    message = "非法输入: 放电截止点必须大于 0V！";
-                    return false;
-                }
-                decimal currentCv = _committedValues.ContainsKey(numCvVolt) ? _committedValues[numCvVolt] : numCvVolt.Value;
-                if (value >= currentCv)
-                {
-                    message = string.Format("非法输入: 放电截止点 ({0:F2}V) 不能大于或等于 CV 恒压点 ({1:F2}V)！", value, currentCv);
-                    return false;
-                }
-            }
-            else if (num == numCycleCount)
-            {
-                if (value < 0)
-                {
-                    message = "非法输入: 循环次数不能为负数！";
-                    return false;
-                }
-            }
+            ValidationContext ctx = new ValidationContext();
+            ctx.CurrentFullCap = (numFullCap != null)
+                ? (_committedValues.ContainsKey(numFullCap) ? _committedValues[numFullCap] : numFullCap.Value)
+                : 0M;
+            ctx.CurrentRemCap = (numRemCap != null)
+                ? (_committedValues.ContainsKey(numRemCap) ? _committedValues[numRemCap] : numRemCap.Value)
+                : 0M;
+            ctx.CurrentCvVolt = (numCvVolt != null)
+                ? (_committedValues.ContainsKey(numCvVolt) ? _committedValues[numCvVolt] : numCvVolt.Value)
+                : 0M;
+            ctx.CurrentCutoffVolt = (numCutoffVolt != null)
+                ? (_committedValues.ContainsKey(numCutoffVolt) ? _committedValues[numCutoffVolt] : numCutoffVolt.Value)
+                : 0M;
+            ctx.IsCutoffEnabled = (numCutoffVolt != null && numCutoffVolt.Enabled);
+            ctx.ProtocolType = GetSelectedProtocolType();
+            ctx.WorkMode = (_comm != null) ? _comm.CurrentWorkMode : WorkMode.SlaveSimulator;
 
-            if (_comm == null || _comm.CurrentWorkMode == WorkMode.SlaveSimulator)
-            {
-                int protIdx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
-                if (protIdx == 4) // SHENGYANG (uint16 0.01V / 0.01Ah, int16 0.01A)
-                {
-                    if (num == numCurrent && (value < -327.68M || value > 327.67M))
-                    {
-                        message = "非法输入: 圣阳协议电流寄存器 (0x1001, signed 0.01A) 有效范围为 -327.68A ~ +327.67A！";
-                        return false;
-                    }
-                    if (num == numMaxChgI && (value < 0 || value > 327.67M))
-                    {
-                        message = "非法输入: 圣阳协议最大充电电流 (0x100C) 有效范围为 0 ~ 327.67A！";
-                        return false;
-                    }
-                    if ((num == numRemCap || num == numFullCap) && value > 655.35M)
-                    {
-                        message = "非法输入: 圣阳协议容量寄存器 (0.01Ah, uint16) 最大支持 655.35Ah！";
-                        return false;
-                    }
-                    if ((num == numVoltage || num == numCvVolt) && value > 655.35M)
-                    {
-                        message = "非法输入: 圣阳协议电压寄存器 (0.01V, uint16) 最大支持 655.35V！";
-                        return false;
-                    }
-                }
-                else if (protIdx == 5) // JBD (uint16 0.01V; Bit7=1 支持 0.1Ah 最高 6553.5Ah)
-                {
-                    if (num == numVoltage && value > 655.35M)
-                    {
-                        message = "非法输入: JBD 协议总压寄存器 (0.01V, uint16) 最大支持 655.35V！";
-                        return false;
-                    }
-                    if ((num == numRemCap || num == numFullCap) && value > 6553.5M)
-                    {
-                        message = "非法输入: JBD 协议容量即使切换 FET Bit7=1 (0.1Ah) 最大仅支持 6553.5Ah！";
-                        return false;
-                    }
-                }
-            }
-
-            return true;
+            return ParameterValidator.ValidateNumericValue(kind, value, ctx, out message);
         }
 
-        private void CommitSingleControl(NumericUpDown num)
+        private bool TryCommitNumeric(NumericUpDown num, bool updateStatusOnSuccess, out string errorMsg)
         {
+            bool blockedByProtection;
+            return TryCommitNumeric(num, updateStatusOnSuccess, out errorMsg, out blockedByProtection);
+        }
+
+        private bool TryCommitNumeric(NumericUpDown num, bool updateStatusOnSuccess, out string errorMsg, out bool blockedByProtection)
+        {
+            errorMsg = string.Empty;
+            blockedByProtection = false;
+            if (num == null) return false;
+
             if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller)
             {
                 RollbackNumeric(num);
-                return;
+                return false;
             }
 
+            decimal targetVal;
             TextBox tb = GetInnerTextBox(num);
             if (tb != null)
             {
                 decimal parsed;
-                if (decimal.TryParse(tb.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out parsed) ||
-                    decimal.TryParse(tb.Text, NumberStyles.Any, CultureInfo.CurrentCulture, out parsed))
+                if (ParameterValidator.TryParseNumericText(tb.Text, num.DecimalPlaces, out parsed))
                 {
                     if (parsed < num.Minimum || parsed > num.Maximum)
                     {
                         FlashControlColor(num, Color.FromArgb(254, 202, 202));
                         RollbackNumeric(num);
-                        lblStatusText.Text = string.Format("⛔ 非法输入: 数值 ({0}) 超出允许量程 [{1} ~ {2}]，已自动拦截回滚！", parsed, num.Minimum, num.Maximum);
-                        return;
+                        errorMsg = string.Format(CultureInfo.InvariantCulture,
+                            "⛔ 非法输入: 数值 ({0}) 超出允许量程 [{1} ~ {2}]，已自动拦截回滚！",
+                            parsed, num.Minimum, num.Maximum);
+                        lblStatusText.Text = errorMsg;
+                        return false;
                     }
 
                     string validationMsg;
@@ -1421,110 +1433,225 @@ namespace BMS_Protocol_Simulator
                     {
                         FlashControlColor(num, Color.FromArgb(254, 202, 202));
                         RollbackNumeric(num);
-                        lblStatusText.Text = "⛔ " + validationMsg;
-                        return;
+                        errorMsg = "⛔ " + validationMsg;
+                        lblStatusText.Text = errorMsg;
+                        return false;
                     }
 
+                    targetVal = parsed;
                     _isUpdatingUi = true;
-                    num.Value = parsed;
-                    tb.Text = (num.DecimalPlaces > 0) ? parsed.ToString("F" + num.DecimalPlaces) : parsed.ToString("F0");
-                    tb.SelectionLength = 0;
-                    _isUpdatingUi = false;
+                    try
+                    {
+                        num.Value = targetVal;
+                        tb.Text = FormatNumericValue(targetVal, num.DecimalPlaces);
+                        tb.SelectionLength = 0;
+                    }
+                    finally
+                    {
+                        _isUpdatingUi = false;
+                    }
                 }
                 else
                 {
                     FlashControlColor(num, Color.FromArgb(254, 202, 202));
                     RollbackNumeric(num);
-                    lblStatusText.Text = "⛔ 非法输入: 格式解析失败，已自动拦截回滚！";
-                    return;
+                    errorMsg = "⛔ 非法输入: 格式解析失败，已自动拦截回滚！";
+                    lblStatusText.Text = errorMsg;
+                    return false;
                 }
             }
             else
             {
-                string validationMsg;
-                if (!ValidateNumeric(num, num.Value, out validationMsg))
+                decimal rounded = ParameterValidator.RoundToPrecision(num.Value, num.DecimalPlaces);
+                if (rounded < num.Minimum || rounded > num.Maximum)
                 {
                     FlashControlColor(num, Color.FromArgb(254, 202, 202));
                     RollbackNumeric(num);
-                    lblStatusText.Text = "⛔ " + validationMsg;
-                    return;
+                    errorMsg = string.Format(CultureInfo.InvariantCulture,
+                        "⛔ 非法输入: 数值 ({0}) 超出允许量程 [{1} ~ {2}]，已自动拦截回滚！",
+                        rounded, num.Minimum, num.Maximum);
+                    lblStatusText.Text = errorMsg;
+                    return false;
+                }
+
+                string validationMsg;
+                if (!ValidateNumeric(num, rounded, out validationMsg))
+                {
+                    FlashControlColor(num, Color.FromArgb(254, 202, 202));
+                    RollbackNumeric(num);
+                    errorMsg = "⛔ " + validationMsg;
+                    lblStatusText.Text = errorMsg;
+                    return false;
+                }
+
+                targetVal = rounded;
+                _isUpdatingUi = true;
+                try
+                {
+                    num.Value = targetVal;
+                }
+                finally
+                {
+                    _isUpdatingUi = false;
                 }
             }
 
-            _committedValues[num] = num.Value;
+            _committedValues[num] = targetVal;
             _isDirty[num] = false;
 
-            ApplyCommittedValueToModel(num);
+            blockedByProtection = ApplyCommittedValueToModel(num);
+            if (!blockedByProtection)
+            {
+                FlashControlColor(num, Color.FromArgb(198, 246, 213));
+                if (updateStatusOnSuccess)
+                {
+                    lblStatusText.Text = "✓ 数值已提交生效";
+                }
+            }
+            return true;
+        }
 
-            FlashControlColor(num, Color.FromArgb(198, 246, 213));
-            lblStatusText.Text = "✓ 数值已提交生效";
+        private void CommitSingleControl(NumericUpDown num)
+        {
+            string err;
+            TryCommitNumeric(num, true, out err);
         }
 
         private void CommitAllControls()
         {
+            if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller) return;
+
             NumericUpDown[] controls = new NumericUpDown[] {
                 numVoltage, numCurrent, numTemp, numSoc, numSoh,
-                numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
+                numFullCap, numRemCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
             };
+
+            bool hasError = false;
+            string firstError = null;
+            bool anyBlockedByProtection = false;
 
             foreach (NumericUpDown num in controls)
             {
-                if (num != null)
+                if (num == null) continue;
+                if (!num.Enabled)
                 {
-                    _committedValues[num] = num.Value;
                     _isDirty[num] = false;
-                    ApplyCommittedValueToModel(num);
-                    FlashControlColor(num, Color.FromArgb(198, 246, 213));
+                    continue;
+                }
+
+                string err;
+                bool blocked;
+                if (!TryCommitNumeric(num, false, out err, out blocked))
+                {
+                    if (!hasError)
+                    {
+                        hasError = true;
+                        firstError = err;
+                    }
+                }
+                else if (blocked)
+                {
+                    anyBlockedByProtection = true;
                 }
             }
-            lblStatusText.Text = "✓ 默认参数已全部提交生效";
+
+            if (hasError)
+            {
+                if (!string.IsNullOrEmpty(firstError)) lblStatusText.Text = firstError;
+            }
+            else if (!anyBlockedByProtection)
+            {
+                lblStatusText.Text = "✓ 默认参数已全部提交生效";
+            }
         }
 
-        private void ApplyCommittedValueToModel(NumericUpDown num)
+        private bool ApplyCommittedValueToModel(NumericUpDown num)
         {
+            if (num == null) return false;
+            decimal val = _committedValues.ContainsKey(num) ? _committedValues[num] : num.Value;
+
+            if (num == numMaxChgI || num == numMaxDisI)
+            {
+                bool isCharge = (num == numMaxChgI);
+                double requested = (double)val;
+                if (requested > 0.0)
+                {
+                    if (isCharge) _userConfiguredMaxChgI = requested;
+                    else _userConfiguredMaxDisI = requested;
+                }
+                else
+                {
+                    bool canFlowNow;
+                    lock (_model.SyncRoot)
+                    {
+                        canFlowNow = isCharge ? _model.CanCharge : _model.CanDischarge;
+                    }
+                    if (canFlowNow)
+                    {
+                        if (isCharge) _userConfiguredMaxChgI = 0.0;
+                        else _userConfiguredMaxDisI = 0.0;
+                    }
+                }
+
+                bool autoEnabled;
+                double effectiveLimit;
+                bool blockedByProtection = ParameterValidator.ApplyConfiguredCurrentLimit(
+                    _model, isCharge, requested, out autoEnabled, out effectiveLimit);
+
+                if (autoEnabled)
+                {
+                    _isUpdatingUi = true;
+                    try
+                    {
+                        if (isCharge && chkChgEn != null) chkChgEn.Checked = true;
+                        else if (!isCharge && chkDisEn != null) chkDisEn.Checked = true;
+                    }
+                    finally
+                    {
+                        _isUpdatingUi = false;
+                    }
+                    UpdateAlarmProtectionVisualStyles();
+                }
+
+                if (blockedByProtection)
+                {
+                    _isUpdatingUi = true;
+                    try
+                    {
+                        UpdateNumericCommitted(num, (decimal)effectiveLimit);
+                    }
+                    finally
+                    {
+                        _isUpdatingUi = false;
+                    }
+                    FlashControlColor(num, Color.FromArgb(254, 240, 138));
+                    double remembered = isCharge ? _userConfiguredMaxChgI : _userConfiguredMaxDisI;
+                    lblStatusText.Text = string.Format(CultureInfo.InvariantCulture,
+                        "⚠️ 当前存在{0}保护跳闸：已拦截输出并将{1}强制置 {2:F1}A（已记忆目标上限 {3:F1}A，全清恢复后自动还原）",
+                        isCharge ? "充电" : "放电",
+                        isCharge ? "最大充电电流" : "最大放电电流",
+                        effectiveLimit,
+                        remembered);
+                    return true;
+                }
+
+                return false;
+            }
+
             lock (_model.SyncRoot)
             {
-                if (num == numVoltage) _model.Voltage = (double)num.Value;
-                else if (num == numCurrent) _model.Current = (double)num.Value;
-                else if (num == numTemp) _model.Temperature = (double)num.Value;
-                else if (num == numSoc) _model.SOC = (double)num.Value;
-                else if (num == numSoh) _model.SOH = (double)num.Value;
-                else if (num == numRemCap) _model.RemainingCapacity = (double)num.Value;
-                else if (num == numFullCap) _model.FullCapacity = (double)num.Value;
-                else if (num == numMaxChgI)
-                {
-                    _model.MaxChargeCurrent = (double)num.Value;
-                    if (_model.MaxChargeCurrent > 0)
-                    {
-                        _userConfiguredMaxChgI = _model.MaxChargeCurrent;
-                        if (!_model.StatusChargeEnable)
-                        {
-                            _model.StatusChargeEnable = true;
-                            _isUpdatingUi = true;
-                            chkChgEn.Checked = true;
-                            _isUpdatingUi = false;
-                        }
-                    }
-                }
-                else if (num == numMaxDisI)
-                {
-                    _model.MaxDischargeCurrent = (double)num.Value;
-                    if (_model.MaxDischargeCurrent > 0)
-                    {
-                        _userConfiguredMaxDisI = _model.MaxDischargeCurrent;
-                        if (!_model.StatusDischargeEnable)
-                        {
-                            _model.StatusDischargeEnable = true;
-                            _isUpdatingUi = true;
-                            chkDisEn.Checked = true;
-                            _isUpdatingUi = false;
-                        }
-                    }
-                }
-                else if (num == numCvVolt) _model.CVVoltage = (double)num.Value;
-                else if (num == numCutoffVolt) _model.CutoffVoltage = (double)num.Value;
-                else if (num == numCycleCount) _model.CycleCount = (int)num.Value;
+                if (num == numVoltage) _model.Voltage = (double)val;
+                else if (num == numCurrent) _model.Current = (double)val;
+                else if (num == numTemp) _model.Temperature = (double)val;
+                else if (num == numSoc) _model.SOC = (double)val;
+                else if (num == numSoh) _model.SOH = (double)val;
+                else if (num == numRemCap) _model.RemainingCapacity = (double)val;
+                else if (num == numFullCap) _model.FullCapacity = (double)val;
+                else if (num == numCvVolt) _model.CVVoltage = (double)val;
+                else if (num == numCutoffVolt) _model.CutoffVoltage = (double)val;
+                else if (num == numCycleCount) _model.CycleCount = (int)val;
             }
+            return false;
         }
 
         private void FlashControlColor(Control ctrl, Color color, int intervalMs = 1200)
@@ -1636,14 +1763,11 @@ namespace BMS_Protocol_Simulator
                 Margin = new Padding(2, 1, 4, 1)
             };
             btnPresetClear.Click += delegate(object s, EventArgs e) {
-                lock (_model.SyncRoot)
-                {
-                    _model.ClearAllAlarmsAndProtections();
-                    _model.MaxChargeCurrent = _userConfiguredMaxChgI > 0 ? _userConfiguredMaxChgI : 100.0;
-                    _model.MaxDischargeCurrent = _userConfiguredMaxDisI > 0 ? _userConfiguredMaxDisI : 100.0;
-                }
+                _model.RestoreNormalOperation(
+                    _userConfiguredMaxChgI > 0 ? _userConfiguredMaxChgI : 100.0,
+                    _userConfiguredMaxDisI > 0 ? _userConfiguredMaxDisI : 100.0);
                 SyncModelToUI();
-                lblStatusText.Text = "已清除所有告警与保护跳闸标志，并恢复正常充放电限流";
+                lblStatusText.Text = "已清除所有告警与保护跳闸标志，并恢复充放电使能与限流";
             };
 
             flpQuickPresets.Controls.Add(btnPresetClear);
@@ -1659,39 +1783,36 @@ namespace BMS_Protocol_Simulator
             flpStatus.AutoScroll = true;
 
             Action refreshChargeDischargeLimits = delegate() {
-                if (!_isUpdatingUi)
+                if (_isUpdatingUi) return;
+
+                double effectiveMaxChg;
+                double effectiveMaxDis;
+                lock (_model.SyncRoot)
                 {
-                    lock (_model.SyncRoot)
-                    {
-                        bool canCharge = _model.CanCharge;
-                        bool canDischarge = _model.CanDischarge;
+                    if (_model.MaxChargeCurrent > 0) _userConfiguredMaxChgI = _model.MaxChargeCurrent;
+                    if (_model.MaxDischargeCurrent > 0) _userConfiguredMaxDisI = _model.MaxDischargeCurrent;
 
-                        _isUpdatingUi = true;
-                        if (!canCharge)
-                        {
-                            if (_model.MaxChargeCurrent > 0) _userConfiguredMaxChgI = _model.MaxChargeCurrent;
-                            _model.MaxChargeCurrent = 0;
-                            UpdateNumericCommitted(numMaxChgI, 0M);
-                        }
-                        else if (_model.MaxChargeCurrent == 0)
-                        {
-                            _model.MaxChargeCurrent = _userConfiguredMaxChgI > 0 ? _userConfiguredMaxChgI : 100.0;
-                            UpdateNumericCommitted(numMaxChgI, (decimal)_model.MaxChargeCurrent);
-                        }
+                    double cfgChg = (_userConfiguredMaxChgI >= 0.0) ? _userConfiguredMaxChgI : 100.0;
+                    double cfgDis = (_userConfiguredMaxDisI >= 0.0) ? _userConfiguredMaxDisI : 100.0;
 
-                        if (!canDischarge)
-                        {
-                            if (_model.MaxDischargeCurrent > 0) _userConfiguredMaxDisI = _model.MaxDischargeCurrent;
-                            _model.MaxDischargeCurrent = 0;
-                            UpdateNumericCommitted(numMaxDisI, 0M);
-                        }
-                        else if (_model.MaxDischargeCurrent == 0)
-                        {
-                            _model.MaxDischargeCurrent = _userConfiguredMaxDisI > 0 ? _userConfiguredMaxDisI : 100.0;
-                            UpdateNumericCommitted(numMaxDisI, (decimal)_model.MaxDischargeCurrent);
-                        }
-                        _isUpdatingUi = false;
-                    }
+                    bool canCharge;
+                    bool canDischarge;
+                    ParameterValidator.ComputeEffectiveLimits(
+                        _model, cfgChg, cfgDis, out canCharge, out canDischarge, out effectiveMaxChg, out effectiveMaxDis);
+
+                    _model.MaxChargeCurrent = effectiveMaxChg;
+                    _model.MaxDischargeCurrent = effectiveMaxDis;
+                }
+
+                _isUpdatingUi = true;
+                try
+                {
+                    UpdateNumericCommitted(numMaxChgI, (decimal)effectiveMaxChg);
+                    UpdateNumericCommitted(numMaxDisI, (decimal)effectiveMaxDis);
+                }
+                finally
+                {
+                    _isUpdatingUi = false;
                 }
             };
 
@@ -1699,7 +1820,8 @@ namespace BMS_Protocol_Simulator
             chkChgEn.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi)
                 {
-                    lock (_model.SyncRoot) { _model.StatusChargeEnable = chkChgEn.Checked; }
+                    bool v = chkChgEn.Checked;
+                    lock (_model.SyncRoot) { _model.StatusChargeEnable = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1708,7 +1830,8 @@ namespace BMS_Protocol_Simulator
             chkDisEn.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi)
                 {
-                    lock (_model.SyncRoot) { _model.StatusDischargeEnable = chkDisEn.Checked; }
+                    bool v = chkDisEn.Checked;
+                    lock (_model.SyncRoot) { _model.StatusDischargeEnable = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1717,28 +1840,32 @@ namespace BMS_Protocol_Simulator
             chkForceChg.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi)
                 {
-                    lock (_model.SyncRoot) { _model.StatusForceCharge = chkForceChg.Checked; }
+                    bool v = chkForceChg.Checked;
+                    lock (_model.SyncRoot) { _model.StatusForceCharge = v; }
                 }
             };
 
             chkFullChg = new CheckBox(); chkFullChg.Text = "请求满充"; chkFullChg.AutoSize = true; chkFullChg.Margin = new Padding(6);
             chkFullChg.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.StatusFullCharge = chkFullChg.Checked; }
+                    bool v = chkFullChg.Checked;
+                    lock (_model.SyncRoot) { _model.StatusFullCharge = v; }
                 }
             };
 
             chkBalance = new CheckBox(); chkBalance.Text = "电芯均衡中"; chkBalance.AutoSize = true; chkBalance.Margin = new Padding(6);
             chkBalance.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.StatusBalancing = chkBalance.Checked; }
+                    bool v = chkBalance.Checked;
+                    lock (_model.SyncRoot) { _model.StatusBalancing = v; }
                 }
             };
 
             chkSleep = new CheckBox(); chkSleep.Text = "休眠状态"; chkSleep.AutoSize = true; chkSleep.Margin = new Padding(6);
             chkSleep.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.StatusSleep = chkSleep.Checked; }
+                    bool v = chkSleep.Checked;
+                    lock (_model.SyncRoot) { _model.StatusSleep = v; }
                 }
             };
 
@@ -1757,50 +1884,52 @@ namespace BMS_Protocol_Simulator
 
             chkWarnSingleOv = new CheckBox(); chkWarnSingleOv.Text = "单体过压警告"; chkWarnSingleOv.AutoSize = true; chkWarnSingleOv.Margin = new Padding(6);
             chkWarnSingleOv.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnSingleOverVolt = chkWarnSingleOv.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnSingleOv.Checked; lock (_model.SyncRoot) { _model.WarnSingleOverVolt = v; } }
             };
 
             chkWarnSingleUv = new CheckBox(); chkWarnSingleUv.Text = "单体欠压警告"; chkWarnSingleUv.AutoSize = true; chkWarnSingleUv.Margin = new Padding(6);
             chkWarnSingleUv.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnSingleUnderVolt = chkWarnSingleUv.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnSingleUv.Checked; lock (_model.SyncRoot) { _model.WarnSingleUnderVolt = v; } }
             };
 
             chkWarnGlobalOv = new CheckBox(); chkWarnGlobalOv.Text = "组端过压警告"; chkWarnGlobalOv.AutoSize = true; chkWarnGlobalOv.Margin = new Padding(6);
             chkWarnGlobalOv.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnGlobalOverVolt = chkWarnGlobalOv.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnGlobalOv.Checked; lock (_model.SyncRoot) { _model.WarnGlobalOverVolt = v; } }
             };
 
             chkWarnGlobalUv = new CheckBox(); chkWarnGlobalUv.Text = "组端欠压警告"; chkWarnGlobalUv.AutoSize = true; chkWarnGlobalUv.Margin = new Padding(6);
             chkWarnGlobalUv.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnGlobalUnderVolt = chkWarnGlobalUv.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnGlobalUv.Checked; lock (_model.SyncRoot) { _model.WarnGlobalUnderVolt = v; } }
             };
 
             chkWarnOc = new CheckBox(); chkWarnOc.Text = "充放电过流警告"; chkWarnOc.AutoSize = true; chkWarnOc.Margin = new Padding(6);
             chkWarnOc.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnOverCurrent = chkWarnOc.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnOc.Checked; lock (_model.SyncRoot) { _model.WarnOverCurrent = v; } }
             };
 
             chkWarnHt = new CheckBox(); chkWarnHt.Text = "高温警告"; chkWarnHt.AutoSize = true; chkWarnHt.Margin = new Padding(6);
             chkWarnHt.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnHighTemp = chkWarnHt.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnHt.Checked; lock (_model.SyncRoot) { _model.WarnHighTemp = v; } }
             };
 
             chkWarnLt = new CheckBox(); chkWarnLt.Text = "低温警告"; chkWarnLt.AutoSize = true; chkWarnLt.Margin = new Padding(6);
             chkWarnLt.CheckedChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi) { lock (_model.SyncRoot) { _model.WarnLowTemp = chkWarnLt.Checked; } }
+                if (!_isUpdatingUi) { bool v = chkWarnLt.Checked; lock (_model.SyncRoot) { _model.WarnLowTemp = v; } }
             };
 
             chkWarnVoltDiff = new CheckBox(); chkWarnVoltDiff.Text = "电芯压差过大"; chkWarnVoltDiff.AutoSize = true; chkWarnVoltDiff.Margin = new Padding(6);
             chkWarnVoltDiff.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.WarnVoltDiff = chkWarnVoltDiff.Checked; }
+                    bool v = chkWarnVoltDiff.Checked;
+                    lock (_model.SyncRoot) { _model.WarnVoltDiff = v; }
                 }
             };
 
             chkWarnLowCap = new CheckBox(); chkWarnLowCap.Text = "电池低电量告警"; chkWarnLowCap.AutoSize = true; chkWarnLowCap.Margin = new Padding(6);
             chkWarnLowCap.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.WarnLowCapacity = chkWarnLowCap.Checked; }
+                    bool v = chkWarnLowCap.Checked;
+                    lock (_model.SyncRoot) { _model.WarnLowCapacity = v; }
                 }
             };
 
@@ -1823,7 +1952,8 @@ namespace BMS_Protocol_Simulator
             chkProtOv = new CheckBox(); chkProtOv.Text = "总压/单体过压保护"; chkProtOv.AutoSize = true; chkProtOv.Margin = new Padding(6);
             chkProtOv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtOverVolt = chkProtOv.Checked; }
+                    bool v = chkProtOv.Checked;
+                    lock (_model.SyncRoot) { _model.ProtOverVolt = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1831,7 +1961,8 @@ namespace BMS_Protocol_Simulator
             chkProtUv = new CheckBox(); chkProtUv.Text = "总压/单体欠压保护"; chkProtUv.AutoSize = true; chkProtUv.Margin = new Padding(6);
             chkProtUv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtUnderVolt = chkProtUv.Checked; }
+                    bool v = chkProtUv.Checked;
+                    lock (_model.SyncRoot) { _model.ProtUnderVolt = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1839,7 +1970,8 @@ namespace BMS_Protocol_Simulator
             chkProtOc = new CheckBox(); chkProtOc.Text = "过流保护"; chkProtOc.AutoSize = true; chkProtOc.Margin = new Padding(6);
             chkProtOc.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtOverCurrent = chkProtOc.Checked; }
+                    bool v = chkProtOc.Checked;
+                    lock (_model.SyncRoot) { _model.ProtOverCurrent = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1847,7 +1979,8 @@ namespace BMS_Protocol_Simulator
             chkProtSc = new CheckBox(); chkProtSc.Text = "输出短路保护"; chkProtSc.AutoSize = true; chkProtSc.Margin = new Padding(6);
             chkProtSc.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtShortCircuit = chkProtSc.Checked; }
+                    bool v = chkProtSc.Checked;
+                    lock (_model.SyncRoot) { _model.ProtShortCircuit = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1855,7 +1988,8 @@ namespace BMS_Protocol_Simulator
             chkProtHt = new CheckBox(); chkProtHt.Text = "电芯过温保护"; chkProtHt.AutoSize = true; chkProtHt.Margin = new Padding(6);
             chkProtHt.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtHighTemp = chkProtHt.Checked; }
+                    bool v = chkProtHt.Checked;
+                    lock (_model.SyncRoot) { _model.ProtHighTemp = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1863,7 +1997,8 @@ namespace BMS_Protocol_Simulator
             chkProtLt = new CheckBox(); chkProtLt.Text = "电芯低温保护"; chkProtLt.AutoSize = true; chkProtLt.Margin = new Padding(6);
             chkProtLt.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtUnderTemp = chkProtLt.Checked; }
+                    bool v = chkProtLt.Checked;
+                    lock (_model.SyncRoot) { _model.ProtUnderTemp = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1871,7 +2006,8 @@ namespace BMS_Protocol_Simulator
             chkProtSys = new CheckBox(); chkProtSys.Text = "BMS系统故障"; chkProtSys.AutoSize = true; chkProtSys.Margin = new Padding(6);
             chkProtSys.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtSystemFault = chkProtSys.Checked; }
+                    bool v = chkProtSys.Checked;
+                    lock (_model.SyncRoot) { _model.ProtSystemFault = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1879,7 +2015,8 @@ namespace BMS_Protocol_Simulator
             chkProtSoftStart = new CheckBox(); chkProtSoftStart.Text = "软起动失败"; chkProtSoftStart.AutoSize = true; chkProtSoftStart.Margin = new Padding(6);
             chkProtSoftStart.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
-                    lock (_model.SyncRoot) { _model.ProtSoftStart = chkProtSoftStart.Checked; }
+                    bool v = chkProtSoftStart.Checked;
+                    lock (_model.SyncRoot) { _model.ProtSoftStart = v; }
                     refreshChargeDischargeLimits();
                 }
             };
@@ -1918,7 +2055,7 @@ namespace BMS_Protocol_Simulator
             GroupBox gbMonitor = new GroupBox();
             gbMonitor.Text = "实时监视 (双击报文行可查看详情)";
             gbMonitor.Dock = DockStyle.Fill;
-            gbMonitor.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
+            gbMonitor.Font = _flagFontRegular;
 
             TableLayoutPanel pnlMon = new TableLayoutPanel();
             pnlMon.Dock = DockStyle.Fill;
@@ -1933,7 +2070,7 @@ namespace BMS_Protocol_Simulator
             FlowLayoutPanel flpStats = new FlowLayoutPanel();
             flpStats.Dock = DockStyle.Fill;
             flpStats.WrapContents = false;
-            flpStats.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+            flpStats.Font = _uiFont85;
 
             lblRxCount = new Label(); lblRxCount.Text = "RX: 0"; lblRxCount.AutoSize = true; lblRxCount.Margin = new Padding(2, 4, 6, 0);
             lblTxCount = new Label(); lblTxCount.Text = "TX: 0"; lblTxCount.AutoSize = true; lblTxCount.Margin = new Padding(2, 4, 6, 0);
@@ -1958,7 +2095,7 @@ namespace BMS_Protocol_Simulator
             {
                 Width = 90,
                 Margin = new Padding(2, 1, 2, 0),
-                Font = new Font("Microsoft YaHei UI", 8f)
+                Font = _uiFont8
             };
 
             flpStats.Controls.AddRange(new Control[] {
@@ -1971,7 +2108,7 @@ namespace BMS_Protocol_Simulator
             rtbLog.Dock = DockStyle.Fill;
             rtbLog.BackColor = Color.FromArgb(20, 24, 30);
             rtbLog.ForeColor = Color.FromArgb(220, 225, 230);
-            rtbLog.Font = new Font("Consolas", 9F, FontStyle.Regular);
+            rtbLog.Font = _logFont;
             rtbLog.ReadOnly = true;
             rtbLog.WordWrap = false;
             rtbLog.HideSelection = false;
@@ -1982,7 +2119,7 @@ namespace BMS_Protocol_Simulator
             FlowLayoutPanel flpLogTools = new FlowLayoutPanel();
             flpLogTools.Dock = DockStyle.Fill;
             flpLogTools.WrapContents = false;
-            flpLogTools.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+            flpLogTools.Font = _uiFont85;
             flpLogTools.Padding = new Padding(2, 3, 2, 2);
 
             chkAutoScroll = new CheckBox(); chkAutoScroll.Text = "自动滚屏"; chkAutoScroll.Checked = true; chkAutoScroll.AutoSize = true; chkAutoScroll.Margin = new Padding(2, 5, 6, 0);
@@ -2071,50 +2208,56 @@ namespace BMS_Protocol_Simulator
         private void ClearMasterTelemetryDisplay()
         {
             _isUpdatingUi = true;
-            lock (_model.SyncRoot)
+            try
             {
-                _model.ClearAllAlarmsAndProtections();
-                _model.StatusChargeEnable = false;
-                _model.StatusDischargeEnable = false;
-                _model.StatusForceCharge = false;
-                _model.StatusFullCharge = false;
-                _model.StatusBalancing = false;
-                _model.StatusSleep = false;
-            }
-
-            NumericUpDown[] allNums = new NumericUpDown[] {
-                numVoltage, numCurrent, numTemp, numSoc, numSoh,
-                numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
-            };
-            for (int i = 0; i < allNums.Length; i++)
-            {
-                if (allNums[i] != null)
+                lock (_model.SyncRoot)
                 {
-                    TextBox tb = GetInnerTextBox(allNums[i]);
-                    if (tb != null)
+                    _model.ClearAllAlarmsAndProtections();
+                    _model.StatusChargeEnable = false;
+                    _model.StatusDischargeEnable = false;
+                    _model.StatusForceCharge = false;
+                    _model.StatusFullCharge = false;
+                    _model.StatusBalancing = false;
+                    _model.StatusSleep = false;
+                }
+
+                NumericUpDown[] allNums = new NumericUpDown[] {
+                    numVoltage, numCurrent, numTemp, numSoc, numSoh,
+                    numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
+                };
+                for (int i = 0; i < allNums.Length; i++)
+                {
+                    if (allNums[i] != null)
                     {
-                        tb.Text = "";
+                        TextBox tb = GetInnerTextBox(allNums[i]);
+                        if (tb != null)
+                        {
+                            tb.Text = "";
+                        }
+                        _isDirty[allNums[i]] = false;
                     }
-                    _isDirty[allNums[i]] = false;
                 }
-            }
 
-            CheckBox[] allChks = new CheckBox[] {
-                chkChgEn, chkDisEn, chkForceChg, chkFullChg, chkBalance, chkSleep,
-                chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
-                chkWarnOc, chkWarnHt, chkWarnLt, chkWarnVoltDiff, chkWarnLowCap,
-                chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys, chkProtSoftStart
-            };
-            for (int i = 0; i < allChks.Length; i++)
-            {
-                if (allChks[i] != null)
+                CheckBox[] allChks = new CheckBox[] {
+                    chkChgEn, chkDisEn, chkForceChg, chkFullChg, chkBalance, chkSleep,
+                    chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
+                    chkWarnOc, chkWarnHt, chkWarnLt, chkWarnVoltDiff, chkWarnLowCap,
+                    chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys, chkProtSoftStart
+                };
+                for (int i = 0; i < allChks.Length; i++)
                 {
-                    allChks[i].Checked = false;
+                    if (allChks[i] != null)
+                    {
+                        allChks[i].Checked = false;
+                    }
                 }
-            }
 
-            UpdateAlarmProtectionVisualStyles();
-            _isUpdatingUi = false;
+                UpdateAlarmProtectionVisualStyles();
+            }
+            finally
+            {
+                _isUpdatingUi = false;
+            }
         }
 
         private void ApplyFlagVisualStyle(CheckBox[] boxes, Color activeColor)
@@ -2251,6 +2394,12 @@ namespace BMS_Protocol_Simulator
         {
             bool isMaster = (cboWorkMode.SelectedIndex == 1);
             bool wasMaster = (_comm.CurrentWorkMode == WorkMode.MasterPoller);
+            if (!wasMaster && isMaster)
+            {
+                _slaveModelSnapshot = _model.CaptureSnapshot();
+                _savedSlaveMaxChgI = _userConfiguredMaxChgI;
+                _savedSlaveMaxDisI = _userConfiguredMaxDisI;
+            }
             _comm.CurrentWorkMode = isMaster ? WorkMode.MasterPoller : WorkMode.SlaveSimulator;
             _comm.TargetSlaveId = (byte)numSpecificId.Value;
             _comm.SpecificId = (int)numSpecificId.Value;
@@ -2335,15 +2484,25 @@ namespace BMS_Protocol_Simulator
 
                 if (wasMaster)
                 {
-                    int preservedCells;
-                    lock (_model.SyncRoot)
+                    if (_slaveModelSnapshot != null)
                     {
-                        preservedCells = _model.GetEffectiveCellCount();
+                        _model.RestoreSnapshot(_slaveModelSnapshot);
+                        _userConfiguredMaxChgI = _savedSlaveMaxChgI;
+                        _userConfiguredMaxDisI = _savedSlaveMaxDisI;
+                        _slaveModelSnapshot = null;
                     }
-                    _model.ApplyProfile(_model.ActiveProfileName);
-                    lock (_model.SyncRoot)
+                    else
                     {
-                        _model.CellCount = preservedCells;
+                        int preservedCells;
+                        lock (_model.SyncRoot)
+                        {
+                            preservedCells = _model.GetEffectiveCellCount();
+                        }
+                        _model.ApplyProfile(_model.ActiveProfileName);
+                        lock (_model.SyncRoot)
+                        {
+                            _model.CellCount = preservedCells;
+                        }
                     }
                     SyncModelToUI();
                 }
@@ -2366,7 +2525,7 @@ namespace BMS_Protocol_Simulator
         {
             SafeBeginInvoke(delegate()
             {
-                if (this.IsDisposed) return;
+                if (this.IsDisposed || _comm == null || _comm.CurrentWorkMode != WorkMode.MasterPoller) return;
 
                 _hasMasterTelemetryReceived = true;
                 SyncModelToUI();
@@ -2602,11 +2761,16 @@ namespace BMS_Protocol_Simulator
                     baud = 9600;
                 }
 
-                if (_comm.Open(portName, baud))
+                int dataBits = 8;
+                Parity parity = Parity.None;
+                StopBits stopBits = StopBits.One;
+
+                if (_comm.Open(portName, baud, parity, dataBits, stopBits))
                 {
+                    string lineCfg = SerialCommManager.FormatLineConfig(dataBits, parity, stopBits);
                     string runningMsg = _comm.CurrentWorkMode == WorkMode.MasterPoller
-                        ? string.Format("✓ 串口已打开 [{0}: {1}]，主机轮询模式运行中，正在采集从机 ID:{2} 遥测数据...", portName, baud, _comm.TargetSlaveId)
-                        : string.Format("✓ 串口已打开 [{0}: {1}]，正在监听总线，等待外部逆变器查询...", portName, baud);
+                        ? string.Format("✓ 串口已打开 [{0}: {1} {2}]，主机轮询模式运行中，正在采集从机 ID:{3} 遥测数据...", portName, baud, lineCfg, _comm.TargetSlaveId)
+                        : string.Format("✓ 串口已打开 [{0}: {1} {2}]，正在监听总线，等待外部逆变器查询...", portName, baud, lineCfg);
                     SetConnectionUiState(true, runningMsg);
                 }
                 else
@@ -2728,65 +2892,81 @@ namespace BMS_Protocol_Simulator
 
         private void SyncModelToUI()
         {
+            BmsSlaveSnapshot snap = _model.CaptureSnapshot();
+            if (snap.MaxChargeCurrent > 0) _userConfiguredMaxChgI = snap.MaxChargeCurrent;
+            if (snap.MaxDischargeCurrent > 0) _userConfiguredMaxDisI = snap.MaxDischargeCurrent;
+
             _isUpdatingUi = true;
-            lock (_model.SyncRoot)
+            try
             {
-                if (_model.MaxChargeCurrent > 0) _userConfiguredMaxChgI = _model.MaxChargeCurrent;
-                if (_model.MaxDischargeCurrent > 0) _userConfiguredMaxDisI = _model.MaxDischargeCurrent;
+                UpdateNumericCommitted(numVoltage, (decimal)snap.Voltage);
+                UpdateNumericCommitted(numCurrent, (decimal)snap.Current);
+                UpdateNumericCommitted(numTemp, (decimal)snap.Temperature);
+                UpdateNumericCommitted(numSoc, (decimal)snap.SOC);
+                UpdateNumericCommitted(numSoh, (decimal)snap.SOH);
+                UpdateNumericCommitted(numRemCap, (decimal)snap.RemainingCapacity);
+                UpdateNumericCommitted(numFullCap, (decimal)snap.FullCapacity);
+                UpdateNumericCommitted(numMaxChgI, (decimal)snap.MaxChargeCurrent);
+                UpdateNumericCommitted(numMaxDisI, (decimal)snap.MaxDischargeCurrent);
+                UpdateNumericCommitted(numCvVolt, (decimal)snap.CVVoltage);
+                UpdateNumericCommitted(numCutoffVolt, (decimal)snap.CutoffVoltage);
+                UpdateNumericCommitted(numCycleCount, (decimal)snap.CycleCount);
 
-                UpdateNumericCommitted(numVoltage, (decimal)_model.Voltage);
-                UpdateNumericCommitted(numCurrent, (decimal)_model.Current);
-                UpdateNumericCommitted(numTemp, (decimal)_model.Temperature);
-                UpdateNumericCommitted(numSoc, (decimal)_model.SOC);
-                UpdateNumericCommitted(numSoh, (decimal)_model.SOH);
-                UpdateNumericCommitted(numRemCap, (decimal)_model.RemainingCapacity);
-                UpdateNumericCommitted(numFullCap, (decimal)_model.FullCapacity);
-                UpdateNumericCommitted(numMaxChgI, (decimal)_model.MaxChargeCurrent);
-                UpdateNumericCommitted(numMaxDisI, (decimal)_model.MaxDischargeCurrent);
-                UpdateNumericCommitted(numCvVolt, (decimal)_model.CVVoltage);
-                UpdateNumericCommitted(numCutoffVolt, (decimal)_model.CutoffVoltage);
-                UpdateNumericCommitted(numCycleCount, (decimal)_model.CycleCount);
+                chkChgEn.Checked = snap.StatusChargeEnable;
+                chkDisEn.Checked = snap.StatusDischargeEnable;
+                chkForceChg.Checked = snap.StatusForceCharge;
+                chkFullChg.Checked = snap.StatusFullCharge;
+                chkBalance.Checked = snap.StatusBalancing;
+                chkSleep.Checked = snap.StatusSleep;
 
-                chkChgEn.Checked = _model.StatusChargeEnable;
-                chkDisEn.Checked = _model.StatusDischargeEnable;
-                chkForceChg.Checked = _model.StatusForceCharge;
-                chkFullChg.Checked = _model.StatusFullCharge;
-                chkBalance.Checked = _model.StatusBalancing;
-                chkSleep.Checked = _model.StatusSleep;
+                chkWarnSingleOv.Checked = snap.WarnSingleOverVolt;
+                chkWarnSingleUv.Checked = snap.WarnSingleUnderVolt;
+                chkWarnGlobalOv.Checked = snap.WarnGlobalOverVolt;
+                chkWarnGlobalUv.Checked = snap.WarnGlobalUnderVolt;
+                chkWarnOc.Checked = snap.WarnOverCurrent;
+                chkWarnHt.Checked = snap.WarnHighTemp;
+                chkWarnLt.Checked = snap.WarnLowTemp;
+                chkWarnVoltDiff.Checked = snap.WarnVoltDiff;
+                chkWarnLowCap.Checked = snap.WarnLowCapacity;
 
-                chkWarnSingleOv.Checked = _model.WarnSingleOverVolt;
-                chkWarnSingleUv.Checked = _model.WarnSingleUnderVolt;
-                chkWarnGlobalOv.Checked = _model.WarnGlobalOverVolt;
-                chkWarnGlobalUv.Checked = _model.WarnGlobalUnderVolt;
-                chkWarnOc.Checked = _model.WarnOverCurrent;
-                chkWarnHt.Checked = _model.WarnHighTemp;
-                chkWarnLt.Checked = _model.WarnLowTemp;
-                chkWarnVoltDiff.Checked = _model.WarnVoltDiff;
-                chkWarnLowCap.Checked = _model.WarnLowCapacity;
-
-                chkProtOv.Checked = _model.ProtOverVolt;
-                chkProtUv.Checked = _model.ProtUnderVolt;
-                chkProtOc.Checked = _model.ProtOverCurrent;
-                chkProtSc.Checked = _model.ProtShortCircuit;
-                chkProtHt.Checked = _model.ProtHighTemp;
-                chkProtLt.Checked = _model.ProtUnderTemp;
-                chkProtSys.Checked = _model.ProtSystemFault;
-                chkProtSoftStart.Checked = _model.ProtSoftStart;
+                chkProtOv.Checked = snap.ProtOverVolt;
+                chkProtUv.Checked = snap.ProtUnderVolt;
+                chkProtOc.Checked = snap.ProtOverCurrent;
+                chkProtSc.Checked = snap.ProtShortCircuit;
+                chkProtHt.Checked = snap.ProtHighTemp;
+                chkProtLt.Checked = snap.ProtUnderTemp;
+                chkProtSys.Checked = snap.ProtSystemFault;
+                chkProtSoftStart.Checked = snap.ProtSoftStart;
 
                 if (cboCellCount != null)
                 {
-                    int cells = _model.GetEffectiveCellCount();
+                    int cells = (snap.CellCount == 8 || snap.CellCount == 15 || snap.CellCount == 16)
+                        ? snap.CellCount
+                        : (string.Equals(snap.ActiveProfileName, "3KU", StringComparison.OrdinalIgnoreCase) ? 8 : 16);
                     cboCellCount.SelectedIndex = (cells == 8) ? 0 : ((cells == 15) ? 1 : 2);
                 }
+
+                if (cboCellDelta != null)
+                {
+                    cboCellDelta.SelectedIndex = (snap.CellImbalanceMv == 20) ? 1
+                        : ((snap.CellImbalanceMv == 50) ? 2
+                        : ((snap.CellImbalanceMv == 150) ? 3
+                        : ((snap.CellImbalanceMv == 300) ? 4 : 0)));
+                }
+
+                UpdateAlarmProtectionVisualStyles();
             }
-            UpdateAlarmProtectionVisualStyles();
-            _isUpdatingUi = false;
+            finally
+            {
+                _isUpdatingUi = false;
+            }
         }
 
         private void UpdateNumericCommitted(NumericUpDown num, decimal val)
         {
             if (num == null) return;
-            decimal clampedVal = Math.Max(num.Minimum, Math.Min(num.Maximum, val));
+            decimal rounded = ParameterValidator.RoundToPrecision(val, num.DecimalPlaces);
+            decimal clampedVal = Math.Max(num.Minimum, Math.Min(num.Maximum, rounded));
             num.Value = clampedVal;
             TextBox tb = GetInnerTextBox(num);
             if (tb != null)
@@ -2797,7 +2977,7 @@ namespace BMS_Protocol_Simulator
                 }
                 else
                 {
-                    tb.Text = (num.DecimalPlaces > 0) ? clampedVal.ToString("F" + num.DecimalPlaces) : clampedVal.ToString("F0");
+                    tb.Text = FormatNumericValue(clampedVal, num.DecimalPlaces);
                 }
             }
             _committedValues[num] = clampedVal;
@@ -2999,17 +3179,31 @@ namespace BMS_Protocol_Simulator
             }
         }
 
+        private void ApplySplitterRatio(double ratio)
+        {
+            if (splitMain == null) return;
+            if (splitMain.Width <= (splitMain.Panel1MinSize + splitMain.Panel2MinSize + 20)) return;
+            double clampedRatio = Math.Max(0.10, Math.Min(0.90, ratio));
+            int targetDist = (int)Math.Round(splitMain.Width * clampedRatio);
+            targetDist = Math.Max(splitMain.Panel1MinSize, Math.Min(targetDist, splitMain.Width - splitMain.Panel2MinSize));
+            _isProgrammaticSplitterMove = true;
+            try
+            {
+                splitMain.SplitterDistance = targetDist;
+            }
+            finally
+            {
+                _isProgrammaticSplitterMove = false;
+            }
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             try
             {
-                if (splitMain != null && splitMain.Width > (splitMain.Panel1MinSize + splitMain.Panel2MinSize + 20))
-                {
-                    int targetDist = (int)(splitMain.Width * 0.52);
-                    targetDist = Math.Max(splitMain.Panel1MinSize, Math.Min(targetDist, splitMain.Width - splitMain.Panel2MinSize));
-                    splitMain.SplitterDistance = targetDist;
-                }
+                ApplySplitterRatio(_splitterRatio);
+                _splitterInitialized = true;
             }
             catch { }
         }
@@ -3020,12 +3214,7 @@ namespace BMS_Protocol_Simulator
             if (this.WindowState == FormWindowState.Minimized) return;
             try
             {
-                if (splitMain != null && splitMain.Width > (splitMain.Panel1MinSize + splitMain.Panel2MinSize + 20))
-                {
-                    int targetDist = (int)(splitMain.Width * 0.52);
-                    targetDist = Math.Max(splitMain.Panel1MinSize, Math.Min(targetDist, splitMain.Width - splitMain.Panel2MinSize));
-                    splitMain.SplitterDistance = targetDist;
-                }
+                ApplySplitterRatio(_splitterInitialized ? _splitterRatio : 0.52);
             }
             catch { }
         }
@@ -3073,18 +3262,20 @@ namespace BMS_Protocol_Simulator
                 _comm.Close();
             }
 
-            if (_flagFontRegular != null)
-            {
-                _flagFontRegular.Dispose();
-                _flagFontRegular = null;
-            }
-            if (_flagFontBold != null)
-            {
-                _flagFontBold.Dispose();
-                _flagFontBold = null;
-            }
-
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                if (_flagFontRegular != null) { _flagFontRegular.Dispose(); _flagFontRegular = null; }
+                if (_flagFontBold != null) { _flagFontBold.Dispose(); _flagFontBold = null; }
+                if (_uiFont85 != null) { _uiFont85.Dispose(); _uiFont85 = null; }
+                if (_uiFont8 != null) { _uiFont8.Dispose(); _uiFont8 = null; }
+                if (_logFont != null) { _logFont.Dispose(); _logFont = null; }
+            }
         }
     }
 }

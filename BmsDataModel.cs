@@ -153,22 +153,32 @@ namespace BMS_Protocol_Simulator
             }
         }
 
-        public bool CanCharge
+        public bool HasChargeBlockingProtection
         {
             get
             {
-                return StatusChargeEnable && !ProtOverVolt && !ProtOverCurrent && !ProtShortCircuit &&
-                       !ProtHighTemp && !ProtUnderTemp && !ProtSystemFault && !ProtSoftStart;
+                return ProtOverVolt || ProtOverCurrent || ProtShortCircuit ||
+                       ProtHighTemp || ProtUnderTemp || ProtSystemFault || ProtSoftStart;
             }
+        }
+
+        public bool HasDischargeBlockingProtection
+        {
+            get
+            {
+                return ProtUnderVolt || ProtOverCurrent || ProtShortCircuit ||
+                       ProtHighTemp || ProtUnderTemp || ProtSystemFault || ProtSoftStart;
+            }
+        }
+
+        public bool CanCharge
+        {
+            get { return StatusChargeEnable && !HasChargeBlockingProtection; }
         }
 
         public bool CanDischarge
         {
-            get
-            {
-                return StatusDischargeEnable && !ProtUnderVolt && !ProtOverCurrent && !ProtShortCircuit &&
-                       !ProtHighTemp && !ProtUnderTemp && !ProtSystemFault && !ProtSoftStart;
-            }
+            get { return StatusDischargeEnable && !HasDischargeBlockingProtection; }
         }
 
         public bool HasWarning
@@ -307,6 +317,165 @@ namespace BMS_Protocol_Simulator
                 StatusSleep = false;
             }
         }
+
+        public void RestoreNormalOperation(double restoredMaxChg, double restoredMaxDis)
+        {
+            lock (_lock)
+            {
+                ClearAllAlarmsAndProtections();
+                StatusChargeEnable = true;
+                StatusDischargeEnable = true;
+                MaxChargeCurrent = restoredMaxChg > 0 ? restoredMaxChg : 100.0;
+                MaxDischargeCurrent = restoredMaxDis > 0 ? restoredMaxDis : 100.0;
+            }
+        }
+
+        public BmsSlaveSnapshot CaptureSnapshot()
+        {
+            lock (_lock)
+            {
+                BmsSlaveSnapshot snap = new BmsSlaveSnapshot();
+                snap.ActiveProfileName = ActiveProfileName;
+                snap.CellCount = CellCount;
+                snap.CellImbalanceMv = CellImbalanceMv;
+
+                snap.Voltage = Voltage;
+                snap.Current = Current;
+                snap.Temperature = Temperature;
+                snap.SOC = SOC;
+                snap.SOH = SOH;
+                snap.RemainingCapacity = RemainingCapacity;
+                snap.FullCapacity = FullCapacity;
+                snap.MaxChargeCurrent = MaxChargeCurrent;
+                snap.MaxDischargeCurrent = MaxDischargeCurrent;
+                snap.CVVoltage = CVVoltage;
+                snap.CutoffVoltage = CutoffVoltage;
+                snap.CycleCount = CycleCount;
+
+                snap.StatusChargeEnable = StatusChargeEnable;
+                snap.StatusDischargeEnable = StatusDischargeEnable;
+                snap.StatusForceCharge = StatusForceCharge;
+                snap.StatusFullCharge = StatusFullCharge;
+                snap.StatusBalancing = StatusBalancing;
+                snap.StatusSleep = StatusSleep;
+
+                snap.WarnSingleOverVolt = WarnSingleOverVolt;
+                snap.WarnSingleUnderVolt = WarnSingleUnderVolt;
+                snap.WarnGlobalOverVolt = WarnGlobalOverVolt;
+                snap.WarnGlobalUnderVolt = WarnGlobalUnderVolt;
+                snap.WarnOverCurrent = WarnOverCurrent;
+                snap.WarnHighTemp = WarnHighTemp;
+                snap.WarnLowTemp = WarnLowTemp;
+                snap.WarnVoltDiff = WarnVoltDiff;
+                snap.WarnLowCapacity = WarnLowCapacity;
+
+                snap.ProtOverVolt = ProtOverVolt;
+                snap.ProtUnderVolt = ProtUnderVolt;
+                snap.ProtOverCurrent = ProtOverCurrent;
+                snap.ProtShortCircuit = ProtShortCircuit;
+                snap.ProtHighTemp = ProtHighTemp;
+                snap.ProtUnderTemp = ProtUnderTemp;
+                snap.ProtSystemFault = ProtSystemFault;
+                snap.ProtSoftStart = ProtSoftStart;
+                return snap;
+            }
+        }
+
+        public void RestoreSnapshot(BmsSlaveSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            lock (_lock)
+            {
+                ActiveProfileName = snapshot.ActiveProfileName;
+                CellCount = snapshot.CellCount;
+                CellImbalanceMv = snapshot.CellImbalanceMv;
+
+                Voltage = snapshot.Voltage;
+                Current = snapshot.Current;
+                Temperature = snapshot.Temperature;
+                SOC = snapshot.SOC;
+                SOH = snapshot.SOH;
+                RemainingCapacity = snapshot.RemainingCapacity;
+                FullCapacity = snapshot.FullCapacity;
+                MaxChargeCurrent = snapshot.MaxChargeCurrent;
+                MaxDischargeCurrent = snapshot.MaxDischargeCurrent;
+                CVVoltage = snapshot.CVVoltage;
+                CutoffVoltage = snapshot.CutoffVoltage;
+                CycleCount = snapshot.CycleCount;
+
+                StatusChargeEnable = snapshot.StatusChargeEnable;
+                StatusDischargeEnable = snapshot.StatusDischargeEnable;
+                StatusForceCharge = snapshot.StatusForceCharge;
+                StatusFullCharge = snapshot.StatusFullCharge;
+                StatusBalancing = snapshot.StatusBalancing;
+                StatusSleep = snapshot.StatusSleep;
+
+                WarnSingleOverVolt = snapshot.WarnSingleOverVolt;
+                WarnSingleUnderVolt = snapshot.WarnSingleUnderVolt;
+                WarnGlobalOverVolt = snapshot.WarnGlobalOverVolt;
+                WarnGlobalUnderVolt = snapshot.WarnGlobalUnderVolt;
+                WarnOverCurrent = snapshot.WarnOverCurrent;
+                WarnHighTemp = snapshot.WarnHighTemp;
+                WarnLowTemp = snapshot.WarnLowTemp;
+                WarnVoltDiff = snapshot.WarnVoltDiff;
+                WarnLowCapacity = snapshot.WarnLowCapacity;
+
+                ProtOverVolt = snapshot.ProtOverVolt;
+                ProtUnderVolt = snapshot.ProtUnderVolt;
+                ProtOverCurrent = snapshot.ProtOverCurrent;
+                ProtShortCircuit = snapshot.ProtShortCircuit;
+                ProtHighTemp = snapshot.ProtHighTemp;
+                ProtUnderTemp = snapshot.ProtUnderTemp;
+                ProtSystemFault = snapshot.ProtSystemFault;
+                ProtSoftStart = snapshot.ProtSoftStart;
+            }
+        }
+    }
+
+    public class BmsSlaveSnapshot
+    {
+        public string ActiveProfileName { get; set; }
+        public int CellCount { get; set; }
+        public int CellImbalanceMv { get; set; }
+
+        public double Voltage { get; set; }
+        public double Current { get; set; }
+        public double Temperature { get; set; }
+        public double SOC { get; set; }
+        public double SOH { get; set; }
+        public double RemainingCapacity { get; set; }
+        public double FullCapacity { get; set; }
+        public double MaxChargeCurrent { get; set; }
+        public double MaxDischargeCurrent { get; set; }
+        public double CVVoltage { get; set; }
+        public double CutoffVoltage { get; set; }
+        public int CycleCount { get; set; }
+
+        public bool StatusChargeEnable { get; set; }
+        public bool StatusDischargeEnable { get; set; }
+        public bool StatusForceCharge { get; set; }
+        public bool StatusFullCharge { get; set; }
+        public bool StatusBalancing { get; set; }
+        public bool StatusSleep { get; set; }
+
+        public bool WarnSingleOverVolt { get; set; }
+        public bool WarnSingleUnderVolt { get; set; }
+        public bool WarnGlobalOverVolt { get; set; }
+        public bool WarnGlobalUnderVolt { get; set; }
+        public bool WarnOverCurrent { get; set; }
+        public bool WarnHighTemp { get; set; }
+        public bool WarnLowTemp { get; set; }
+        public bool WarnVoltDiff { get; set; }
+        public bool WarnLowCapacity { get; set; }
+
+        public bool ProtOverVolt { get; set; }
+        public bool ProtUnderVolt { get; set; }
+        public bool ProtOverCurrent { get; set; }
+        public bool ProtShortCircuit { get; set; }
+        public bool ProtHighTemp { get; set; }
+        public bool ProtUnderTemp { get; set; }
+        public bool ProtSystemFault { get; set; }
+        public bool ProtSoftStart { get; set; }
     }
 
     public class SimulatorDefaultsConfig

@@ -102,7 +102,7 @@ namespace BMS_Protocol_Simulator
                     message = "非法输入: 放电截止点必须大于 0V！";
                     return false;
                 }
-                if (ctx != null && value >= ctx.CurrentCvVolt)
+                if (ctx != null && ctx.IsCutoffEnabled && value >= ctx.CurrentCvVolt)
                 {
                     message = string.Format(inv, "非法输入: 放电截止点 ({0:F2}V) 不能大于或等于 CV 恒压点 ({1:F2}V)！", value, ctx.CurrentCvVolt);
                     return false;
@@ -166,14 +166,66 @@ namespace BMS_Protocol_Simulator
             return Math.Round(value, decimalPlaces, MidpointRounding.AwayFromZero);
         }
 
-        public static void ComputeEffectiveLimits(
-            BmsDataModel model,
-            double configuredMaxChg,
-            double configuredMaxDis,
-            out bool canCharge,
-            out bool canDischarge,
-            out double effectiveMaxChg,
-            out double effectiveMaxDis)
+        public static bool TryParseNumericText(string text, int decimalPlaces, out decimal parsed)
+        {
+            parsed = 0M;
+            if (string.IsNullOrEmpty(text)) return false;
+
+            NumberStyles style = NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite |
+                                 NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint;
+            decimal raw;
+            CultureInfo current = CultureInfo.CurrentCulture;
+            if (decimal.TryParse(text, style, CultureInfo.InvariantCulture, out raw) ||
+                (current.NumberFormat.NumberDecimalSeparator != "." && decimal.TryParse(text, style, current, out raw)))
+            {
+                parsed = RoundToPrecision(raw, decimalPlaces);
+                return true;
+            }
+            return false;
+        }
+
+        public static bool ApplyConfiguredCurrentLimit(BmsDataModel model, bool isCharge, double requestedLimit,
+            out bool autoEnabledStatus, out double effectiveLimit)
+        {
+            autoEnabledStatus = false;
+            effectiveLimit = 0.0;
+            if (model == null) return false;
+
+            double clamped = requestedLimit > 0.0 ? requestedLimit : 0.0;
+            lock (model.SyncRoot)
+            {
+                if (clamped <= 0.0)
+                {
+                    if (isCharge) model.MaxChargeCurrent = 0.0;
+                    else model.MaxDischargeCurrent = 0.0;
+                    return false;
+                }
+
+                bool blocked = isCharge ? model.HasChargeBlockingProtection : model.HasDischargeBlockingProtection;
+                if (blocked)
+                {
+                    if (isCharge) model.MaxChargeCurrent = 0.0;
+                    else model.MaxDischargeCurrent = 0.0;
+                    return true;
+                }
+
+                bool enabled = isCharge ? model.StatusChargeEnable : model.StatusDischargeEnable;
+                if (!enabled)
+                {
+                    if (isCharge) model.StatusChargeEnable = true;
+                    else model.StatusDischargeEnable = true;
+                    autoEnabledStatus = true;
+                }
+
+                effectiveLimit = clamped;
+                if (isCharge) model.MaxChargeCurrent = effectiveLimit;
+                else model.MaxDischargeCurrent = effectiveLimit;
+                return false;
+            }
+        }
+
+        public static void ComputeEffectiveLimits(BmsDataModel model, double configuredMaxChg, double configuredMaxDis,
+            out bool canCharge, out bool canDischarge, out double effectiveMaxChg, out double effectiveMaxDis)
         {
             if (model == null)
             {
