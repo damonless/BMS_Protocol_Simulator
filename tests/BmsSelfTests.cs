@@ -79,6 +79,7 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite5_CaptureReportExporter_MdCsvJson_AndZeroFakeDefaults", Suite5_CaptureReportExporter_MdCsvJson_AndZeroFakeDefaults);
             RunTest("Suite5_CaptureFilter_NonDestructive_AndDissectorRecord", Suite5_CaptureFilter_NonDestructive_AndDissectorRecord);
             RunTest("Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose", Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose);
+            RunTest("Suite5_UxPolish_DashboardDissectorAndExporter", Suite5_UxPolish_DashboardDissectorAndExporter);
 
             Console.WriteLine("--------------------------------------------------");
             Console.WriteLine("Summary: {0} passed, {1} failed", _passed, _failed);
@@ -5001,10 +5002,10 @@ namespace BMS_Protocol_Simulator
             AssertContains(md, "01 03 00 20 00 0C 45 C5", "MD contains full TX raw HEX");
             AssertContains(md, "01 03 18 10 66 14 C8", "MD contains full RX raw HEX");
             AssertContains(md, "01 03 02 AA BB 00 00", "MD contains full bad frame HEX");
-            AssertContains(md, "| RTT_total | 25.40 | 15.20 | 20.30 | 25.40 | 25.40 |", "MD contains RTT_total 4D stats");
-            AssertContains(md, "| T_first_raw | 18.00 | -- | -- | -- | -- |", "MD contains T_first_raw");
-            AssertContains(md, "| T_turnaround_est | 17.17 | -- | 13.22 | -- | 17.17 |", "MD contains T_turnaround_est");
-            AssertContains(md, "| T_frame | 7.40 | -- | -- | -- | -- |", "MD contains T_frame");
+            AssertContains(md, "| 总往返 (RTT_total) | 25.40 | 15.20 | 20.30 | 25.40 | 25.40 |", "MD contains RTT_total 4D stats");
+            AssertContains(md, "| 首字节 (T_first_raw) | 18.00 | -- | -- | -- | -- |", "MD contains T_first_raw");
+            AssertContains(md, "| 从机周转 (T_turnaround_est) | 17.17 | -- | 13.22 | -- | 17.17 |", "MD contains T_turnaround_est");
+            AssertContains(md, "| 帧宽 (T_frame) | 7.40 | -- | -- | -- | -- |", "MD contains T_frame");
             AssertContains(md, "Max = `3330 mV`, Min = `3305 mV`, ΔV = `25 mV` (4 节)", "MD contains cell summary");
             AssertContains(md, "| Cell #1 | 3310 | 3.310 |  |", "MD contains Cell #1");
             AssertContains(md, "| Cell #3 | 3305 | 3.305 | Min |", "MD contains Cell #3 Min");
@@ -5024,7 +5025,7 @@ namespace BMS_Protocol_Simulator
             string emptyMd = CaptureReportExporter.ExportMarkdown(new CaptureReportContext());
             AssertContains(emptyMd, "| 串口 | -- |", "Empty MD port shows --");
             AssertContains(emptyMd, "| 波特率 | -- |", "Empty MD baud shows --");
-            AssertContains(emptyMd, "| RTT_total | -- | -- | -- | -- | -- |", "Empty MD latency shows --");
+            AssertContains(emptyMd, "| 总往返 (RTT_total) | -- | -- | -- | -- | -- |", "Empty MD latency shows --");
             AssertContains(emptyMd, "-- (未采集)", "Empty MD cells/temps show -- (未采集)");
             AssertContains(emptyMd, "-- (无原始寄存器或扩展字段)", "Empty MD raw shows --");
             AssertContains(emptyMd, "-- (无抓包记录)", "Empty MD captures show --");
@@ -5186,8 +5187,10 @@ namespace BMS_Protocol_Simulator
                 AssertContains(dash.SummaryIdentityText, "SN: --", "Empty SummaryIdentityText SN is --");
                 AssertContains(dash.SummaryIdentityText, "总压: --", "Empty SummaryIdentityText voltage is --");
                 AssertContains(dash.LatencySummaryText, "样本数: 0", "Empty LatencySummaryText samples == 0");
-                AssertContains(dash.LatencySummaryText, "T_first_raw: -- ms", "Empty LatencySummaryText T_first_raw is --");
-                AssertContains(dash.LatencySummaryText, "-- / -- / -- / -- / -- ms", "Empty LatencySummaryText RTT is --");
+                AssertContains(dash.LatencySummaryText, "首字节 T_first_raw: -- ms", "Empty LatencySummaryText T_first_raw is --");
+                AssertContains(dash.LatencySummaryText, "帧宽 T_frame: -- ms", "Empty LatencySummaryText T_frame is --");
+                AssertContains(dash.LatencySummaryText, "总往返 RTT_total (最新/最小/平均/最大/P95): -- / -- / -- / -- / -- ms", "Empty LatencySummaryText RTT is --");
+                AssertContains(dash.LatencySummaryText, "从机周转 T_turnaround_est (最新/平均/P95): -- / -- / -- ms", "Empty LatencySummaryText T_turnaround_est is --");
                 AssertContains(dash.CellSummaryText, "Max: -- mV", "Empty CellSummaryText is --");
 
                 // 2. Feed snapshot with 4 cells, 2 temps, registers & bitmaps
@@ -5239,7 +5242,9 @@ namespace BMS_Protocol_Simulator
                 AssertContains(dash.SummaryIdentityText, "53.20V", "SummaryIdentityText Voltage");
                 AssertContains(dash.SummaryIdentityText, "85.0%", "SummaryIdentityText SOC");
                 AssertContains(dash.LatencySummaryText, "样本数: 3", "LatencySummaryText SampleCount");
-                AssertContains(dash.LatencySummaryText, "15.20", "LatencySummaryText LastRttMs");
+                AssertContains(dash.LatencySummaryText, "首字节 T_first_raw: 10.10 ms", "LatencySummaryText LastFirstRawMs");
+                AssertContains(dash.LatencySummaryText, "总往返 RTT_total (最新/最小/平均/最大/P95): 15.20 / 12.10 / 14.00 / 16.50 / 16.50 ms", "LatencySummaryText RTT");
+                AssertContains(dash.LatencySummaryText, "从机周转 T_turnaround_est (最新/平均/P95): 9.20 / 8.90 / 9.50 ms", "LatencySummaryText TurnaroundEst");
                 AssertContains(dash.CellSummaryText, "Max: 3340 mV", "CellSummaryText Max");
                 AssertContains(dash.CellSummaryText, "Min: 3300 mV", "CellSummaryText Min");
                 AssertContains(dash.CellSummaryText, "ΔV: 40 mV", "CellSummaryText Delta");
@@ -5274,6 +5279,252 @@ namespace BMS_Protocol_Simulator
                 AssertContains(dash.CellSummaryText, "Max: -- mV", "ClearDisplay resets CellSummaryText to --");
             }
             AssertTrue(dashRef.IsDisposed, "MasterDashboardControl disposed cleanly");
+        }
+
+        private static System.Windows.Forms.DataGridView FindGridByFirstHeader(System.Windows.Forms.Control root, string firstHeader)
+        {
+            if (root == null) return null;
+            System.Windows.Forms.DataGridView dgv = root as System.Windows.Forms.DataGridView;
+            if (dgv != null && dgv.Columns.Count > 0 && string.Equals(dgv.Columns[0].HeaderText, firstHeader, StringComparison.Ordinal))
+            {
+                return dgv;
+            }
+            System.Windows.Forms.TabControl tc = root as System.Windows.Forms.TabControl;
+            if (tc != null)
+            {
+                for (int i = 0; i < tc.TabPages.Count; i++)
+                {
+                    System.Windows.Forms.DataGridView found = FindGridByFirstHeader(tc.TabPages[i], firstHeader);
+                    if (found != null) return found;
+                }
+            }
+            for (int i = 0; i < root.Controls.Count; i++)
+            {
+                System.Windows.Forms.DataGridView found = FindGridByFirstHeader(root.Controls[i], firstHeader);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void Suite5_UxPolish_DashboardDissectorAndExporter()
+        {
+            // 1. MasterDashboardControl: NaN latency, temp >= 60 / <= 0 / NaN coloring, and warning/protection status summary
+            using (MasterDashboardControl dash = new MasterDashboardControl())
+            {
+                LatencyStatsSnapshot nanLat = new LatencyStatsSnapshot
+                {
+                    SampleCount = 2,
+                    WindowCount = 2,
+                    LastRttMs = double.NaN,
+                    MinRttMs = double.PositiveInfinity,
+                    AvgRttMs = double.NaN,
+                    MaxRttMs = double.NegativeInfinity,
+                    P95RttMs = double.NaN,
+                    LastFirstRawMs = double.NaN,
+                    LastTurnaroundEstMs = double.NaN,
+                    AvgTurnaroundEstMs = double.NaN,
+                    P95TurnaroundEstMs = double.NaN,
+                    LastFrameMs = double.NaN
+                };
+
+                string latLine = MasterDashboardControl.FormatLatencyLine(nanLat);
+                AssertNotContains(latLine, "NaN", "FormatLatencyLine must not emit NaN");
+                AssertNotContains(latLine, "Infinity", "FormatLatencyLine must not emit Infinity");
+                AssertContains(latLine, "总往返 RTT_total:--ms", "FormatLatencyLine NaN RTT falls back to --");
+
+                MasterTelemetrySnapshot snapWarn = new MasterTelemetrySnapshot();
+                snapWarn.ProtocolName = "CVTE (Modbus RTU)";
+                snapWarn.TargetId = 1;
+                snapWarn.Voltage = double.NaN;
+                snapWarn.Current = 12.50;
+                snapWarn.Temperature = double.NaN;
+                snapWarn.SOC = 78.0;
+                snapWarn.TemperaturesC = new double[] { 60.0, 65.5, 0.0, -5.2, double.NaN, 25.0 };
+                snapWarn.StatusChargeEnable = true;
+                snapWarn.StatusDischargeEnable = false;
+                snapWarn.WarnSingleOverVolt = true;
+                snapWarn.WarnHighTemp = true;
+
+                dash.UpdateData(snapWarn, nanLat);
+                AssertEqual(6, dash.TempRowCount, "Dashboard TempRowCount == 6");
+                AssertNotContains(dash.LatencySummaryText, "NaN", "Dashboard LatencySummaryText must not contain NaN");
+                AssertNotContains(dash.LatencySummaryText, "Infinity", "Dashboard LatencySummaryText must not contain Infinity");
+                AssertContains(dash.LatencySummaryText, "首字节 T_first_raw: -- ms", "Dashboard NaN T_first_raw shows --");
+                AssertContains(dash.LatencySummaryText, "总往返 RTT_total (最新/最小/平均/最大/P95): -- / -- / -- / -- / -- ms", "Dashboard NaN RTT shows --");
+                AssertNotContains(dash.SummaryIdentityText, "NaN", "Dashboard SummaryIdentityText must not contain NaN");
+                AssertContains(dash.SummaryIdentityText, "总压: --", "Dashboard NaN Voltage shows --");
+                AssertContains(dash.SummaryIdentityText, "温度: --", "Dashboard NaN Temperature shows --");
+                AssertContains(dash.SummaryIdentityText, "状态: 存在告警", "Dashboard status summary reflects warning");
+                AssertContains(dash.SummaryIdentityText, "充/放使能: 开 / 关", "Dashboard charge/discharge enable text");
+                AssertContains(dash.SummaryIdentityText, "告警: 2", "Dashboard warning count == 2");
+                AssertContains(dash.SummaryIdentityText, "保护: 0", "Dashboard protection count == 0");
+
+                System.Windows.Forms.DataGridView tempGrid = FindGridByFirstHeader(dash, "探头");
+                AssertTrue(tempGrid != null, "Dashboard temp grid located");
+                AssertEqual("60.0", tempGrid.Rows[0].Cells[1].Value.ToString(), "Temp >= 60.0 value");
+                AssertEqual("偏高", tempGrid.Rows[0].Cells[2].Value.ToString(), "Temp >= 60.0 state");
+                AssertEqual(System.Drawing.Color.FromArgb(254, 226, 226), tempGrid.Rows[0].DefaultCellStyle.BackColor, "Temp >= 60.0 high-temp red highlight");
+                AssertEqual("偏高", tempGrid.Rows[1].Cells[2].Value.ToString(), "Temp 65.5 state");
+                AssertEqual(System.Drawing.Color.FromArgb(254, 226, 226), tempGrid.Rows[1].DefaultCellStyle.BackColor, "Temp 65.5 high-temp red highlight");
+                AssertEqual("0.0", tempGrid.Rows[2].Cells[1].Value.ToString(), "Temp <= 0.0 value");
+                AssertEqual("偏低", tempGrid.Rows[2].Cells[2].Value.ToString(), "Temp <= 0.0 state");
+                AssertEqual(System.Drawing.Color.FromArgb(219, 234, 254), tempGrid.Rows[2].DefaultCellStyle.BackColor, "Temp <= 0.0 low-temp blue highlight");
+                AssertEqual("偏低", tempGrid.Rows[3].Cells[2].Value.ToString(), "Temp -5.2 state");
+                AssertEqual(System.Drawing.Color.FromArgb(219, 234, 254), tempGrid.Rows[3].DefaultCellStyle.BackColor, "Temp -5.2 low-temp blue highlight");
+                AssertEqual("--", tempGrid.Rows[4].Cells[1].Value.ToString(), "Temp NaN value is --");
+                AssertEqual("无效", tempGrid.Rows[4].Cells[2].Value.ToString(), "Temp NaN state is 无效");
+                AssertEqual(System.Drawing.SystemColors.Window, tempGrid.Rows[4].DefaultCellStyle.BackColor, "Temp NaN uses default BackColor");
+                AssertEqual("正常", tempGrid.Rows[5].Cells[2].Value.ToString(), "Temp 25.0 state is 正常");
+                AssertEqual(System.Drawing.SystemColors.Window, tempGrid.Rows[5].DefaultCellStyle.BackColor, "Temp 25.0 uses default BackColor");
+
+                MasterTelemetrySnapshot snapProt = snapWarn.Clone();
+                snapProt.ProtOverVolt = true;
+                snapProt.ProtHighTemp = true;
+                dash.UpdateData(snapProt, nanLat);
+                AssertContains(dash.SummaryIdentityText, "状态: 保护跳闸", "Dashboard status summary reflects protection trip");
+                AssertContains(dash.SummaryIdentityText, "告警: 2", "Dashboard warning count preserved on trip");
+                AssertContains(dash.SummaryIdentityText, "保护: 2", "Dashboard protection count == 2");
+            }
+
+            // 2. CaptureReportExporter: ExportMarkdown Section 3 local time & ExportCsv empty/NaN latencies
+            DateTime utcUpdate = new DateTime(2026, 12, 8, 10, 45, 30, 123, DateTimeKind.Utc);
+            string expectedLocal = utcUpdate.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+            MasterTelemetrySnapshot expSnap = new MasterTelemetrySnapshot();
+            expSnap.ProtocolName = "CVTE (Modbus RTU)";
+            expSnap.TargetId = 1;
+            expSnap.SuccessfulFrames = 5;
+            expSnap.ExceptionFrames = 1;
+            expSnap.LastUpdatedUtc = utcUpdate;
+
+            CaptureRecord recTxNoResp = new CaptureRecord
+            {
+                SequenceId = 1,
+                TransactionId = 1,
+                Timestamp = utcUpdate,
+                IsTx = true,
+                Kind = CaptureRecordKind.TxRequest,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 12,
+                RawBytes = new byte[] { 0x01, 0x03, 0x00, 0x20, 0x00, 0x0C, 0x45, 0xC5 },
+                Timing = new TransactionTiming { HasResponse = false, TxWireMs = double.NaN },
+                Summary = "TX poll"
+            };
+            CaptureRecord recRxTimeout = new CaptureRecord
+            {
+                SequenceId = 2,
+                TransactionId = 1,
+                Timestamp = utcUpdate.AddMilliseconds(150),
+                IsTx = false,
+                Kind = CaptureRecordKind.RxTimeout,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 12,
+                RawBytes = null,
+                Timing = new TransactionTiming { HasResponse = false, RttTotalMs = 150.0, TFirstRawMs = 150.0, TxWireMs = double.NaN },
+                Summary = "Timeout",
+                ErrorReason = "No response"
+            };
+            CaptureRecord recRxNan = new CaptureRecord
+            {
+                SequenceId = 3,
+                TransactionId = 2,
+                Timestamp = utcUpdate.AddMilliseconds(300),
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 4,
+                RawBytes = new byte[] { 0x01, 0x03, 0x02, 0x12, 0x34 },
+                Timing = new TransactionTiming
+                {
+                    HasResponse = true,
+                    RttTotalMs = double.NaN,
+                    TFirstRawMs = double.NaN,
+                    TTurnaroundEstMs = double.PositiveInfinity,
+                    TFrameMs = double.NaN,
+                    TxWireMs = 0.83
+                },
+                Summary = "Valid with invalid timing"
+            };
+
+            CaptureReportContext expCtx = new CaptureReportContext
+            {
+                GeneratedAt = utcUpdate,
+                PortName = "COM3",
+                BaudRate = 9600,
+                LineConfig = "8N1",
+                ProtocolName = "CVTE (Modbus RTU)",
+                TargetId = 1,
+                Snapshot = expSnap,
+                Records = new CaptureRecord[] { recTxNoResp, recRxTimeout, recRxNan },
+                TotalWritten = 3,
+                DroppedCount = 0
+            };
+
+            string mdReport = CaptureReportExporter.ExportMarkdown(expCtx);
+            AssertContains(mdReport, "最后更新(本地)", "ExportMarkdown Section 3 contains 最后更新(本地)");
+            AssertContains(mdReport, "| 最后更新(本地) | " + expectedLocal + " |", "ExportMarkdown formats LastUpdatedUtc in local time");
+
+            string csvReport = CaptureReportExporter.ExportCsv(expCtx);
+            AssertNotContains(csvReport, "NaN", "ExportCsv must not output NaN");
+            AssertNotContains(csvReport, "Infinity", "ExportCsv must not output Infinity");
+            string[] csvLines = csvReport.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            AssertEqual(4, csvLines.Length, "ExportCsv has header + 3 records");
+            AssertContains(csvLines[1], ",12,,,,,,01 03 00 20 00 0C 45 C5,", "TX no-response record leaves all timing columns empty");
+            AssertContains(csvLines[2], ",12,,,,,,,Timeout,", "RX timeout no-response record leaves all timing columns empty");
+            AssertContains(csvLines[3], ",4,,,,,0.830,01 03 02 12 34,", "RX NaN/Infinity timing outputs empty RX cells and finite TxWireMs");
+
+            // 3. ProtocolDissector: full headers for unknown start addr, known start addr, and 0x11 FW label
+            byte[] modbusUnknown = BuildStandardModbusReadResponse(1, 0x03, new ushort[] { 0x1234, 0xFFFE });
+            string repUnknown = ProtocolDissector.DissectFrame(modbusUnknown, new DissectContext
+            {
+                ProtocolName = "CVTE (Modbus RTU)",
+                IsTx = false
+            });
+            AssertContains(repUnknown, "无符号十进制", "Unknown start addr dissector contains full 无符号十进制 header");
+            AssertContains(repUnknown, "有符号十进制", "Unknown start addr dissector contains full 有符号十进制 header");
+            AssertNotContains(repUnknown, "寄存器地址", "Unknown start addr dissector does not emit 寄存器地址 header");
+
+            string repKnown = ProtocolDissector.DissectFrame(modbusUnknown, new DissectContext
+            {
+                ProtocolName = "CVTE (Modbus RTU)",
+                IsTx = false,
+                RequestFunctionCode = 0x03,
+                HasRequestAddress = true,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 2
+            });
+            AssertContains(repKnown, "寄存器地址", "Known start addr dissector contains full 寄存器地址 header");
+            AssertContains(repKnown, "0x0020", "Known start addr dissector starts at 0x0020");
+
+            byte[] payload11 = new byte[18];
+            byte[] m11 = Encoding.ASCII.GetBytes("BMS-UX");
+            Array.Copy(m11, 0, payload11, 0, m11.Length);
+            payload11[6] = 0x2A;
+            payload11[7] = 0x02;
+            payload11[8] = 0x03;
+            payload11[9] = 0x2A;
+            payload11[10] = 0x01;
+            payload11[11] = 0x04;
+            payload11[12] = 0x2A;
+            byte[] sn11 = Encoding.ASCII.GetBytes("SN001");
+            Array.Copy(sn11, 0, payload11, 13, sn11.Length);
+            byte[] body11 = new byte[3 + payload11.Length];
+            body11[0] = 1;
+            body11[1] = 0x11;
+            body11[2] = (byte)payload11.Length;
+            Array.Copy(payload11, 0, body11, 3, payload11.Length);
+            byte[] frame11 = BuildModbusArbitrary(body11);
+            string rep11 = ProtocolDissector.DissectFrame(frame11, new DissectContext { IsTx = false });
+            AssertContains(rep11, "固件版本 (FW)", "0x11 dissector contains 固件版本 (FW)");
+            AssertContains(rep11, "V2.03", "0x11 dissector decodes FW version");
         }
     }
 }

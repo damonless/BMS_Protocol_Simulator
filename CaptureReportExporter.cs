@@ -92,19 +92,19 @@ namespace BMS_Protocol_Simulator
             sb.AppendLine("| 指标 | 最新 (ms) | 最小 (ms) | 平均 (ms) | 最大 (ms) | P95 (ms) |");
             sb.AppendLine("| :--- | ---: | ---: | ---: | ---: | ---: |");
             bool hasLat = lat.SampleCount > 0;
-            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| RTT_total | {0} | {1} | {2} | {3} | {4} |",
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| 总往返 (RTT_total) | {0} | {1} | {2} | {3} | {4} |",
                 FmtLat(hasLat, lat.LastRttMs), FmtLat(hasLat, lat.MinRttMs), FmtLat(hasLat, lat.AvgRttMs), FmtLat(hasLat, lat.MaxRttMs), FmtLat(hasLat, lat.P95RttMs)));
-            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| T_first_raw | {0} | -- | -- | -- | -- |", FmtLat(hasLat, lat.LastFirstRawMs)));
-            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| T_turnaround_est | {0} | -- | {1} | -- | {2} |",
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| 首字节 (T_first_raw) | {0} | -- | -- | -- | -- |", FmtLat(hasLat, lat.LastFirstRawMs)));
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| 从机周转 (T_turnaround_est) | {0} | -- | {1} | -- | {2} |",
                 FmtLat(hasLat, lat.LastTurnaroundEstMs), FmtLat(hasLat, lat.AvgTurnaroundEstMs), FmtLat(hasLat, lat.P95TurnaroundEstMs)));
-            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| T_frame | {0} | -- | -- | -- | -- |", FmtLat(hasLat, lat.LastFrameMs)));
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| 帧宽 (T_frame) | {0} | -- | -- | -- | -- |", FmtLat(hasLat, lat.LastFrameMs)));
             sb.AppendLine();
 
             sb.AppendLine("## 3. 电池身份与核心遥测");
             sb.AppendLine("| 字段 | 值 | 字段 | 值 |");
             sb.AppendLine("| :--- | :--- | :--- | :--- |");
             AppendMdPair(sb, "协议", StrOrDash(snap.ProtocolName), "目标 ID", snap.TargetId.HasValue ? snap.TargetId.Value.ToString(CultureInfo.InvariantCulture) : "--");
-            AppendMdPair(sb, "成功帧 / 异常帧", string.Format(CultureInfo.InvariantCulture, "{0} / {1}", snap.SuccessfulFrames, snap.ExceptionFrames), "最后更新(UTC)", snap.LastUpdatedUtc.HasValue ? snap.LastUpdatedUtc.Value.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) : "--");
+            AppendMdPair(sb, "成功帧 / 异常帧", string.Format(CultureInfo.InvariantCulture, "{0} / {1}", snap.SuccessfulFrames, snap.ExceptionFrames), "最后更新(本地)", snap.LastUpdatedUtc.HasValue ? snap.LastUpdatedUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) : "--");
             AppendMdPair(sb, "SN", StrOrDash(snap.SerialNumber), "厂商", StrOrDash(snap.ManufacturerName));
             AppendMdPair(sb, "固件版本 (FW)", StrOrDash(snap.FirmwareVersion), "硬件版本 (HW)", StrOrDash(snap.HardwareVersion));
             AppendMdPair(sb, "电池型号", StrOrDash(snap.BatteryModel), "串数", snap.CellCount.HasValue ? snap.CellCount.Value.ToString(CultureInfo.InvariantCulture) + "S" : "--");
@@ -200,10 +200,10 @@ namespace BMS_Protocol_Simulator
                     if (r == null) continue;
                     string dirKind = (r.IsTx ? "TX" : "RX") + "/" + r.Kind.ToString();
                     bool hasRxTiming = !r.IsTx && r.Timing.HasResponse;
-                    string rtt = hasRxTiming ? r.Timing.RttTotalMs.ToString("F2", CultureInfo.InvariantCulture) : "--";
-                    string firstRaw = hasRxTiming ? r.Timing.TFirstRawMs.ToString("F2", CultureInfo.InvariantCulture) : "--";
-                    string turn = hasRxTiming ? r.Timing.TTurnaroundEstMs.ToString("F2", CultureInfo.InvariantCulture) : "--";
-                    string frame = hasRxTiming ? r.Timing.TFrameMs.ToString("F2", CultureInfo.InvariantCulture) : (r.IsTx ? r.Timing.TxWireMs.ToString("F2", CultureInfo.InvariantCulture) : "--");
+                    string rtt = FmtLat(hasRxTiming, r.Timing.RttTotalMs);
+                    string firstRaw = FmtLat(hasRxTiming, r.Timing.TFirstRawMs);
+                    string turn = FmtLat(hasRxTiming, r.Timing.TTurnaroundEstMs);
+                    string frame = hasRxTiming ? FmtLat(true, r.Timing.TFrameMs) : (r.IsTx ? FmtLat(true, r.Timing.TxWireMs) : "--");
                     string sumText = string.IsNullOrEmpty(r.ErrorReason) ? (r.Summary ?? "") : ((r.Summary ?? "") + " [" + r.ErrorReason + "]").Trim();
                     sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} |",
                         r.SequenceId,
@@ -243,11 +243,12 @@ namespace BMS_Protocol_Simulator
                 sb.Append(string.Format(CultureInfo.InvariantCulture, "0x{0:X2}", r.RequestFunctionCode)).Append(',');
                 sb.Append(string.Format(CultureInfo.InvariantCulture, "0x{0:X4}", r.RequestStartAddress)).Append(',');
                 sb.Append(r.RequestRegisterCount.ToString(CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.Timing.RttTotalMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.Timing.TFirstRawMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.Timing.TTurnaroundEstMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.Timing.TFrameMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.Timing.TxWireMs.ToString("F3", CultureInfo.InvariantCulture)).Append(',');
+                bool hasRxTiming = !r.IsTx && r.Timing.HasResponse;
+                sb.Append(hasRxTiming ? FmtCsvDouble(r.Timing.RttTotalMs) : "").Append(',');
+                sb.Append(hasRxTiming ? FmtCsvDouble(r.Timing.TFirstRawMs) : "").Append(',');
+                sb.Append(hasRxTiming ? FmtCsvDouble(r.Timing.TTurnaroundEstMs) : "").Append(',');
+                sb.Append(hasRxTiming ? FmtCsvDouble(r.Timing.TFrameMs) : "").Append(',');
+                sb.Append(FmtCsvDouble(r.Timing.TxWireMs)).Append(',');
                 sb.Append(EscapeCsv(FormatBytesHex(r.RawBytes))).Append(',');
                 sb.Append(EscapeCsv(r.Summary ?? "")).Append(',');
                 sb.AppendLine(EscapeCsv(r.ErrorReason ?? ""));
@@ -422,6 +423,7 @@ namespace BMS_Protocol_Simulator
 
         private static bool ContainsIgnoreCase(string source, string kw) { return !string.IsNullOrEmpty(source) && source.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0; }
         private static string FmtLat(bool hasSample, double val) { return (!hasSample || double.IsNaN(val) || double.IsInfinity(val)) ? "--" : val.ToString("F2", CultureInfo.InvariantCulture); }
+        private static string FmtCsvDouble(double v) { return (double.IsNaN(v) || double.IsInfinity(v)) ? "" : v.ToString("F3", CultureInfo.InvariantCulture); }
         private static string FmtD(double? val, string fmt, string suffix) { return (!val.HasValue || double.IsNaN(val.Value) || double.IsInfinity(val.Value)) ? "--" : val.Value.ToString(fmt, CultureInfo.InvariantCulture) + (suffix ?? ""); }
         private static string FmtB(bool? val) { return val.HasValue ? (val.Value ? "是" : "否") : "--"; }
         private static string StrOrDash(string s) { return string.IsNullOrEmpty(s) ? "--" : EscapeMd(s); }

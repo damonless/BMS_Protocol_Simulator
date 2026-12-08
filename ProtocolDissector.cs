@@ -260,7 +260,7 @@ namespace BMS_Protocol_Simulator
                 for (int i = snStart; i < pEnd; i++) if (raw[i] == 0x2A) { s4 = i; break; }
                 List<string[]> rows = new List<string[]>();
                 R(rows, "产品型号 (Model)", Encoding.ASCII.GetString(raw, pStart, s1 - pStart).TrimEnd('\0', ' '));
-                R(rows, "固件版本 (SW Ver)", string.Format("V{0:X}.{1:X2}", raw[s1 + 1], raw[s1 + 2]));
+                R(rows, "固件版本 (FW)", string.Format("V{0:X}.{1:X2}", raw[s1 + 1], raw[s1 + 2]));
                 R(rows, "硬件版本 (HW Ver)", string.Format("V{0:X}.{1:X2}", raw[s2 + 1], raw[s2 + 2]));
                 R(rows, "序列号   (SN)", snStart < s4 ? Encoding.ASCII.GetString(raw, snStart, Math.Min(20, s4 - snStart)).TrimEnd('\0', ' ') : "");
                 sb.AppendLine(); AppendTable(sb, new string[] { "产品属性", "解析数值" }, new int[] { 18, 38 }, rows, true);
@@ -310,8 +310,8 @@ namespace BMS_Protocol_Simulator
                 if (!hasStart) rows.Add(new string[] { string.Format("Word #{0}", i), string.Format("0x{0:X4}", uVal), uVal.ToString(), sVal.ToString(), scale });
                 else { ushort addr = (ushort)(startAddr + i); rows.Add(new string[] { string.Format("Word #{0}", i), string.Format("0x{0:X4}", addr), string.Format("0x{0:X4}", uVal), uVal.ToString(), scale, ProtocolRegisterMaps.FormatModbusRegisterSemantic(protoKey, fc, addr, uVal, sVal) }); }
             }
-            if (!hasStart) AppendTable(sb, new string[] { "寄存器序", "十六进制", "无符号十进", "有符号十进", "常见缩放参考" }, new int[] { 8, 8, 10, 10, 14 }, rows, false);
-            else AppendTable(sb, new string[] { "寄存器序", "寄存器址", "十六进制", "无符号值", "常见缩放参考", "协议字段与物理量解析" }, new int[] { 8, 8, 8, 8, 14, 36 }, rows, true);
+            if (!hasStart) AppendTable(sb, new string[] { "寄存器序", "十六进制", "无符号十进制", "有符号十进制", "常见缩放参考" }, new int[] { 8, 8, 12, 12, 14 }, rows, false);
+            else AppendTable(sb, new string[] { "寄存器序", "寄存器地址", "十六进制", "无符号值", "常见缩放参考", "协议字段与物理量解析" }, new int[] { 8, 10, 8, 8, 14, 36 }, rows, true);
         }
 
         private static void DissectPylonFrame(StringBuilder sb, byte[] raw, DissectContext ctx)
@@ -446,7 +446,7 @@ namespace BMS_Protocol_Simulator
                 R(rows, "SOC / 循环次数", string.Format("{0}% / {1} 次", rsoc, uCyc));
                 R(rows, "MOS 开关状态(FET)", ProtocolRegisterMaps.FormatJbdFetBits(fet));
                 R(rows, "电池串数/NTC探头", string.Format("{0} 串 / {1} 个探头", strings, ntc));
-                for (int k = 0; k < ntc && dLen >= 23 + (k + 1) * 2; k++) { ushort tk = (ushort)((raw[27 + k * 2] << 8) | raw[28 + k * 2]); R(rows, string.Format("NTC 探头 #{0} 温度", k + 1), string.Format("{0:F1} °C ({1:F1} K)", (tk - 2731) / 10.0, tk / 10.0)); }
+                for (int k = 0; k < ntc && dLen >= 23 + (k + 1) * 2; k++) { ushort tk = (ushort)((raw[27 + k * 2] << 8) | raw[28 + k * 2]); R(rows, string.Format("NTC 探头 #{0} 温度", k + 1), string.Format("{0:F1} ℃ ({1:F1} K)", (tk - 2731) / 10.0, tk / 10.0)); }
                 R(rows, "保护状态字 (Prot)", ProtocolRegisterMaps.FormatJbdProtBits(prot));
                 int tail = 4 + 23 + ntc * 2, tailBytes = (ntc * 2 <= dLen - 23) ? (dLen - 23 - ntc * 2) : 0;
                 if (tailBytes >= 1) R(rows, "环境湿度", string.Format("{0} %", raw[tail]));

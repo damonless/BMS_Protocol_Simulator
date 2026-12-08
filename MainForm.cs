@@ -83,14 +83,21 @@ namespace BMS_Protocol_Simulator
     public class ScanProgressDialog : Form
     {
         private SerialCommManager _comm;
+        private Label lblTitle;
         private ProgressBar pbProgress;
         private Label lblCurrent;
         private Label lblFound;
+        private Label lblPickId;
+        private ComboBox cboFoundIds;
+        private Button btnSwitchAndClose;
         private Button btnCancel;
         private bool _isCompleted = false;
+        private List<byte> _foundPackIds = new List<byte>();
         private Font _fontRegular;
         private Font _fontTitle;
         private Font _fontSmall;
+
+        public byte? SelectedSlaveId { get; private set; }
 
         public ScanProgressDialog(SerialCommManager comm)
         {
@@ -107,7 +114,7 @@ namespace BMS_Protocol_Simulator
         private void BuildUI()
         {
             this.Text = "扫描从机";
-            this.ClientSize = new Size(390, 155);
+            this.ClientSize = new Size(416, 198);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.StartPosition = FormStartPosition.CenterParent;
             this.MaximizeBox = false;
@@ -126,7 +133,7 @@ namespace BMS_Protocol_Simulator
             }
             catch { }
 
-            Label lblTitle = new Label
+            lblTitle = new Label
             {
                 Text = "正在扫描总线在线电池包...",
                 Font = _fontTitle,
@@ -140,15 +147,15 @@ namespace BMS_Protocol_Simulator
                 Text = "准备扫描 (ID 1 ~ 15, 0)...",
                 Font = _fontSmall,
                 ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(22, 40),
-                Size = new Size(346, 18),
+                Location = new Point(22, 42),
+                Size = new Size(372, 18),
                 AutoEllipsis = true
             };
 
             pbProgress = new ProgressBar
             {
-                Location = new Point(22, 62),
-                Size = new Size(346, 18),
+                Location = new Point(22, 66),
+                Size = new Size(372, 18),
                 Minimum = 0,
                 Maximum = 16,
                 Value = 0,
@@ -160,28 +167,74 @@ namespace BMS_Protocol_Simulator
                 Text = "已发现从机: 暂无",
                 Font = _fontSmall,
                 ForeColor = Color.FromArgb(100, 116, 139),
-                Location = new Point(22, 98),
-                AutoSize = true
+                Location = new Point(22, 92),
+                Size = new Size(372, 18),
+                AutoEllipsis = true
+            };
+
+            lblPickId = new Label
+            {
+                Text = "目标从机 ID:",
+                Font = _fontRegular,
+                ForeColor = Color.FromArgb(30, 41, 59),
+                Location = new Point(22, 122),
+                AutoSize = true,
+                Visible = false
+            };
+
+            cboFoundIds = new ComboBox
+            {
+                Location = new Point(108, 119),
+                Width = 100,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Visible = false
+            };
+
+            btnSwitchAndClose = new Button
+            {
+                Text = "切换至所选 ID 并关闭",
+                Font = _fontRegular,
+                Size = new Size(156, 28),
+                Location = new Point(142, 156),
+                UseVisualStyleBackColor = true,
+                Visible = false,
+                Enabled = false
+            };
+            btnSwitchAndClose.Click += delegate(object s, EventArgs e) {
+                if (cboFoundIds != null && cboFoundIds.SelectedIndex >= 0 && cboFoundIds.SelectedIndex < _foundPackIds.Count)
+                {
+                    SelectedSlaveId = _foundPackIds[cboFoundIds.SelectedIndex];
+                    this.DialogResult = DialogResult.OK;
+                }
+                else
+                {
+                    this.DialogResult = DialogResult.Cancel;
+                }
+                this.Close();
             };
 
             btnCancel = new Button
             {
                 Text = "取消",
                 Font = _fontRegular,
-                Size = new Size(78, 28),
-                Location = new Point(290, 92),
+                Size = new Size(88, 28),
+                Location = new Point(306, 156),
                 UseVisualStyleBackColor = true
             };
             btnCancel.Click += delegate(object s, EventArgs e) {
-                if (_comm != null) _comm.CancelScan();
+                if (!_isCompleted && _comm != null) _comm.CancelScan();
                 this.DialogResult = DialogResult.Cancel;
                 this.Close();
             };
 
+            this.CancelButton = btnCancel;
             this.Controls.Add(lblTitle);
             this.Controls.Add(lblCurrent);
             this.Controls.Add(pbProgress);
             this.Controls.Add(lblFound);
+            this.Controls.Add(lblPickId);
+            this.Controls.Add(cboFoundIds);
+            this.Controls.Add(btnSwitchAndClose);
             this.Controls.Add(btnCancel);
         }
 
@@ -200,7 +253,11 @@ namespace BMS_Protocol_Simulator
         {
             SafeBeginInvoke(delegate()
             {
-                if (this.IsDisposed) return;
+                if (this.IsDisposed || _isCompleted) return;
+                if (e.TotalSteps > 0 && pbProgress.Maximum != e.TotalSteps)
+                {
+                    pbProgress.Maximum = e.TotalSteps;
+                }
                 pbProgress.Value = Math.Max(0, Math.Min(pbProgress.Maximum, e.CurrentStep));
                 lblCurrent.Text = string.Format("正在探测从机 ID: {0} (进度: {1}/{2})", e.CurrentId, e.CurrentStep, e.TotalSteps);
                 if (e.FoundPacks != null && e.FoundPacks.Count > 0)
@@ -217,8 +274,64 @@ namespace BMS_Protocol_Simulator
             {
                 if (this.IsDisposed) return;
                 _isCompleted = true;
-                this.DialogResult = DialogResult.OK;
-                this.Close();
+                pbProgress.Value = pbProgress.Maximum;
+
+                if (_comm != null && _comm.WasScanAbortedByDisconnect)
+                {
+                    this.DialogResult = DialogResult.Abort;
+                    this.Close();
+                    return;
+                }
+                if (_comm != null && _comm.WasScanCancelled)
+                {
+                    this.DialogResult = DialogResult.Cancel;
+                    this.Close();
+                    return;
+                }
+
+                _foundPackIds.Clear();
+                cboFoundIds.Items.Clear();
+
+                if (foundPacks != null && foundPacks.Count > 0)
+                {
+                    lblTitle.Text = "总线扫描完成";
+                    lblCurrent.Text = string.Format("共探测到 {0} 个在线从机，请选择目标 ID：", foundPacks.Count);
+                    lblCurrent.ForeColor = Color.FromArgb(22, 101, 52);
+                    lblFound.Text = string.Format("已发现从机: ID {0}", string.Join(", ", foundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray()));
+                    lblFound.ForeColor = Color.FromArgb(22, 101, 52);
+
+                    int preferredIdx = 0;
+                    for (int i = 0; i < foundPacks.Count; i++)
+                    {
+                        byte id = foundPacks[i];
+                        _foundPackIds.Add(id);
+                        cboFoundIds.Items.Add(string.Format("ID {0}", id));
+                        if (_comm != null && id == _comm.TargetSlaveId)
+                        {
+                            preferredIdx = i;
+                        }
+                    }
+                    cboFoundIds.SelectedIndex = preferredIdx;
+                    lblPickId.Visible = true;
+                    cboFoundIds.Visible = true;
+                    btnSwitchAndClose.Visible = true;
+                    btnSwitchAndClose.Enabled = true;
+                    this.AcceptButton = btnSwitchAndClose;
+                }
+                else
+                {
+                    lblTitle.Text = "总线扫描完成";
+                    lblCurrent.Text = "未探测到在线从机，请检查接线或波特率";
+                    lblCurrent.ForeColor = Color.FromArgb(180, 83, 9);
+                    lblFound.Text = "已发现从机: 无";
+                    lblFound.ForeColor = Color.FromArgb(100, 116, 139);
+                    lblPickId.Visible = false;
+                    cboFoundIds.Visible = false;
+                    btnSwitchAndClose.Visible = false;
+                    btnSwitchAndClose.Enabled = false;
+                }
+
+                btnCancel.Text = "仅关闭";
             });
         }
 
@@ -274,10 +387,11 @@ namespace BMS_Protocol_Simulator
     {
         private Font _uiFont;
         private Font _rtbFont;
+        private Timer _copyStatusTimer;
 
         public FrameInspectorDialog(string reportText)
         {
-            this.Text = "报文深度解剖器 (Frame Anatomy Inspector)";
+            this.Text = "报文深度解剖器 (Protocol Dissector)";
             this.MinimumSize = new Size(680, 420);
             this.StartPosition = FormStartPosition.CenterParent;
             _uiFont = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
@@ -327,13 +441,28 @@ namespace BMS_Protocol_Simulator
                 Location = new Point(16, 8),
                 UseVisualStyleBackColor = true
             };
+
+            _copyStatusTimer = new Timer { Interval = 1500 };
+            _copyStatusTimer.Tick += delegate(object s, EventArgs e) {
+                _copyStatusTimer.Stop();
+                if (!btnCopy.IsDisposed) btnCopy.Text = "复制报告";
+            };
+
             btnCopy.Click += delegate(object s, EventArgs e) {
                 try
                 {
                     Clipboard.SetText(rtb.Text);
                     btnCopy.Text = "✓ 已复制";
                 }
-                catch { }
+                catch
+                {
+                    btnCopy.Text = "复制失败";
+                }
+                if (_copyStatusTimer != null)
+                {
+                    _copyStatusTimer.Stop();
+                    _copyStatusTimer.Start();
+                }
             };
 
             Button btnClose = new Button
@@ -375,6 +504,7 @@ namespace BMS_Protocol_Simulator
             base.Dispose(disposing);
             if (disposing)
             {
+                if (_copyStatusTimer != null) { _copyStatusTimer.Stop(); _copyStatusTimer.Dispose(); _copyStatusTimer = null; }
                 if (_uiFont != null) { _uiFont.Dispose(); _uiFont = null; }
                 if (_rtbFont != null) { _rtbFont.Dispose(); _rtbFont = null; }
             }
@@ -468,6 +598,20 @@ namespace BMS_Protocol_Simulator
             }
         }
 
+        private class NoWheelComboBox : ComboBox
+        {
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                if (!this.DroppedDown)
+                {
+                    HandledMouseEventArgs hme = e as HandledMouseEventArgs;
+                    if (hme != null) hme.Handled = true;
+                    return;
+                }
+                base.OnMouseWheel(e);
+            }
+        }
+
         // ── Win32 API 锁定、热插拔监听与双向防闪烁滚动 ──
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT
@@ -556,6 +700,11 @@ namespace BMS_Protocol_Simulator
         private CheckBox chkAutoScroll, chkShowTime, chkShowHex, chkFilterAlarmOnly;
         private TextBox txtLogFilter;
         private Button btnClearLog, btnExportLog;
+        private readonly List<LogEventArgs> _slaveLogCache = new List<LogEventArgs>();
+        private Timer _logFilterDebounceTimer;
+        private bool _clearLogArmed = false;
+        private Timer _clearLogConfirmTimer;
+        private ContextMenuStrip _logContextMenu;
 
         // ── 主机右半区多 Tab 看板与抓包流控件 ──
         private TabControl tabMasterRight;
@@ -567,7 +716,9 @@ namespace BMS_Protocol_Simulator
         private TextBox txtCaptureFilter;
         private CheckBox chkCaptureAutoScroll;
         private Button btnClearCapture;
-        private Button btnExportCaptureReport;
+        private bool _clearCaptureArmed = false;
+        private Timer _clearCaptureConfirmTimer;
+        private ContextMenuStrip _captureContextMenu;
         private Timer _masterUiTimer;
         private long _lastCaptureSeqId = 0;
         private long _lastSyncedSuccessFrames = -1;
@@ -577,11 +728,22 @@ namespace BMS_Protocol_Simulator
         // ── 状态栏 ──
         private StatusStrip statusStrip;
         private ToolStripStatusLabel lblStatusText, lblProtocolBadge;
+        private DateTime _statusHoldUntilUtc = DateTime.MinValue;
 
         // ── 智能协议自适应识别与扩展设定 ──
         private CheckBox chkAutoAdapt;
         private Label lblCellCount;
         private ComboBox cboCellCount;
+
+        // ── UX 辅助状态与工具 ──
+        private ToolTip _toolTip;
+        private string _lastExportDir = "";
+        private bool _hasUnexportedCaptures = false;
+        private bool _portsInitialized = false;
+        private BmsSlaveSnapshot _lastPresetUndo = null;
+        private double _lastPresetUndoMaxChgI = 100.0;
+        private double _lastPresetUndoMaxDisI = 100.0;
+        private Button btnUndoReset;
 
         private Font _flagFontRegular;
         private Font _flagFontBold;
@@ -626,6 +788,22 @@ namespace BMS_Protocol_Simulator
             _masterUiTimer = new Timer { Interval = 50 };
             _masterUiTimer.Tick += MasterUiTimer_Tick;
 
+            _logFilterDebounceTimer = new Timer { Interval = 150 };
+            _logFilterDebounceTimer.Tick += delegate(object s, EventArgs e) {
+                if (_logFilterDebounceTimer != null) _logFilterDebounceTimer.Stop();
+                RebuildSlaveLogFromCache();
+            };
+
+            _clearLogConfirmTimer = new Timer { Interval = 3000 };
+            _clearLogConfirmTimer.Tick += delegate(object s, EventArgs e) {
+                DisarmClearLogButton();
+            };
+
+            _clearCaptureConfirmTimer = new Timer { Interval = 3000 };
+            _clearCaptureConfirmTimer.Tick += delegate(object s, EventArgs e) {
+                DisarmClearCaptureButton();
+            };
+
             _model = new BmsDataModel();
             _comm = new SerialCommManager(_model);
             _comm.OnLogEvent += Comm_OnLogEvent;
@@ -636,12 +814,15 @@ namespace BMS_Protocol_Simulator
             _comm.OnPortDisconnected += Comm_OnPortDisconnected;
 
             BuildUI();
+            SetupToolTips();
             RefreshPorts(true);
+            _portsInitialized = true;
             ApplyLoadedStartupConfig();
             SyncModelToUI();
             UpdateWorkModeUI();
             UpdateProtocolControlStates();
             UpdateProtocolBadge();
+            UpdateActionButtonsState();
             _isConfigInitialized = true;
         }
 
@@ -711,7 +892,7 @@ namespace BMS_Protocol_Simulator
             Label lblPort = new Label { Text = "端口:", AutoSize = true, Margin = new Padding(2, 6, 2, 0) };
             flpTopRow1.Controls.Add(lblPort);
 
-            cboPort = new ComboBox { Width = 75, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboPort = new NoWheelComboBox { Width = 98, DropDownStyle = ComboBoxStyle.DropDownList };
             flpTopRow1.Controls.Add(cboPort);
 
             btnRefresh = new Button { Text = "刷新", Width = 44, Height = 25, Margin = new Padding(2, 2, 6, 0) };
@@ -721,7 +902,7 @@ namespace BMS_Protocol_Simulator
             Label lblBaud = new Label { Text = "波特率:", AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
             flpTopRow1.Controls.Add(lblBaud);
 
-            cboBaud = new ComboBox { Width = 75, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboBaud = new NoWheelComboBox { Width = 72, DropDownStyle = ComboBoxStyle.DropDownList };
             cboBaud.Items.AddRange(new object[] { "9600", "2400", "4800", "19200", "38400", "57600", "115200" });
             cboBaud.SelectedIndex = 0;
             cboBaud.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -729,15 +910,15 @@ namespace BMS_Protocol_Simulator
             };
             flpTopRow1.Controls.Add(cboBaud);
 
-            cboLineFormat = new ComboBox { Width = 58, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(3, 3, 2, 0) };
-            cboLineFormat.Items.AddRange(new object[] { "8N1", "8E1", "8O1" });
+            cboLineFormat = new NoWheelComboBox { Width = 64, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(3, 3, 2, 0) };
+            cboLineFormat.Items.AddRange(new object[] { "8-N-1", "8-E-1", "8-O-1" });
             cboLineFormat.SelectedIndex = 0;
             flpTopRow1.Controls.Add(cboLineFormat);
 
             Label lblProt = new Label { Text = "协议:", AutoSize = true, Margin = new Padding(6, 6, 2, 0) };
             flpTopRow1.Controls.Add(lblProt);
 
-            cboProtocol = new ComboBox { Width = 100, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboProtocol = new NoWheelComboBox { Width = 98, DropDownStyle = ComboBoxStyle.DropDownList };
             cboProtocol.Items.AddRange(new object[] {
                 "CVTE",
                 "GROWATT",
@@ -753,7 +934,7 @@ namespace BMS_Protocol_Simulator
             Label lblMode = new Label { Text = "工作模式:", AutoSize = true, Margin = new Padding(6, 6, 2, 0) };
             flpTopRow1.Controls.Add(lblMode);
 
-            cboWorkMode = new ComboBox { Width = 95, DropDownStyle = ComboBoxStyle.DropDownList };
+            cboWorkMode = new NoWheelComboBox { Width = 92, DropDownStyle = ComboBoxStyle.DropDownList };
             cboWorkMode.Items.AddRange(new object[] { "从机模拟", "主机轮询" });
             cboWorkMode.SelectedIndex = 0;
             cboWorkMode.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -817,29 +998,33 @@ namespace BMS_Protocol_Simulator
             };
             flpTopRow2.Controls.Add(numSpecificId);
 
-            // 从机通信层故障注入与单芯压差模拟控件 (简洁无图标、标准文本色)
+            // 从机通信层故障注入与单芯压差模拟控件 (激活态醒目高亮)
             chkSimSilence = new CheckBox { Text = "模拟断线", AutoSize = true, Margin = new Padding(4, 6, 6, 0) };
             chkSimSilence.CheckedChanged += delegate(object s, EventArgs e) {
                 _comm.SimulateSilence = chkSimSilence.Checked;
-                lblStatusText.Text = chkSimSilence.Checked
+                chkSimSilence.ForeColor = chkSimSilence.Checked ? Color.FromArgb(185, 28, 28) : SystemColors.ControlText;
+                chkSimSilence.Font = chkSimSilence.Checked ? _flagFontBold : _flagFontRegular;
+                SetStatusMessage(chkSimSilence.Checked
                     ? "已开启 [模拟断线]：从机不回传应答帧，用于验证逆变器通信失联故障"
-                    : "已关闭 [模拟断线]：从机恢复正常应答";
+                    : "已关闭 [模拟断线]：从机恢复正常应答", false);
             };
             flpTopRow2.Controls.Add(chkSimSilence);
 
             chkSimCrcErr = new CheckBox { Text = "校验错包", AutoSize = true, Margin = new Padding(4, 6, 6, 0) };
             chkSimCrcErr.CheckedChanged += delegate(object s, EventArgs e) {
                 _comm.SimulateCorruptChecksum = chkSimCrcErr.Checked;
-                lblStatusText.Text = chkSimCrcErr.Checked
+                chkSimCrcErr.ForeColor = chkSimCrcErr.Checked ? Color.FromArgb(185, 28, 28) : SystemColors.ControlText;
+                chkSimCrcErr.Font = chkSimCrcErr.Checked ? _flagFontBold : _flagFontRegular;
+                SetStatusMessage(chkSimCrcErr.Checked
                     ? "已开启 [校验错包]：从机应答帧注入 CRC/Checksum 错误，用于验证防误码容错"
-                    : "已关闭 [校验错包]：从机恢复正常校验码";
+                    : "已关闭 [校验错包]：从机恢复正常校验码", false);
             };
             flpTopRow2.Controls.Add(chkSimCrcErr);
 
             lblSimDelay = new Label { Text = "延时:", AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
             flpTopRow2.Controls.Add(lblSimDelay);
 
-            cboSimDelay = new ComboBox { Width = 76, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 6, 0) };
+            cboSimDelay = new NoWheelComboBox { Width = 76, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 6, 0) };
             cboSimDelay.Items.AddRange(new object[] { "正常", "+100ms", "+300ms", "+800ms" });
             cboSimDelay.SelectedIndex = 0;
             cboSimDelay.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -850,13 +1035,21 @@ namespace BMS_Protocol_Simulator
                     case 2: _comm.ExtraResponseDelayMs = 300; break;
                     case 3: _comm.ExtraResponseDelayMs = 800; break;
                 }
+                bool delayActive = (cboSimDelay.SelectedIndex > 0);
+                cboSimDelay.ForeColor = delayActive ? Color.FromArgb(180, 83, 9) : SystemColors.WindowText;
+                cboSimDelay.Font = delayActive ? _flagFontBold : _flagFontRegular;
+                if (lblSimDelay != null)
+                {
+                    lblSimDelay.ForeColor = delayActive ? Color.FromArgb(180, 83, 9) : SystemColors.ControlText;
+                    lblSimDelay.Font = delayActive ? _flagFontBold : _flagFontRegular;
+                }
             };
             flpTopRow2.Controls.Add(cboSimDelay);
 
             lblCellDelta = new Label { Text = "压差:", AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
             flpTopRow2.Controls.Add(lblCellDelta);
 
-            cboCellDelta = new ComboBox { Width = 124, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 4, 0) };
+            cboCellDelta = new NoWheelComboBox { Width = 124, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 3, 4, 0) };
             cboCellDelta.Items.AddRange(new object[] { "自动(20/240mV)", "20mV", "50mV", "150mV", "300mV" });
             cboCellDelta.SelectedIndex = 0;
             cboCellDelta.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -873,11 +1066,11 @@ namespace BMS_Protocol_Simulator
                 lock (_model.SyncRoot) { _model.CellImbalanceMv = deltaMv; }
                 if (deltaMv == 0)
                 {
-                    lblStatusText.Text = "单芯压差已设为 自动(常态20mV / 压差告警自动注入240mV)";
+                    SetStatusMessage("单芯压差已设为 自动(常态20mV / 压差告警自动注入240mV)", false);
                 }
                 else
                 {
-                    lblStatusText.Text = string.Format("单芯压差已设为 {0}mV", deltaMv);
+                    SetStatusMessage(string.Format("单芯压差已设为 {0}mV", deltaMv), false);
                 }
             };
             flpTopRow2.Controls.Add(cboCellDelta);
@@ -889,18 +1082,50 @@ namespace BMS_Protocol_Simulator
                     _comm.NotifyExternalPortLost("检测到串口物理连接已断开");
                     return;
                 }
-                if (!_comm.IsOpen) { MessageBox.Show("请先打开串口再执行扫描！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                if (!_comm.IsOpen)
+                {
+                    SetStatusMessage("⚠️ 请先打开串口再执行扫描", true);
+                    FlashControlColor(btnConnect, Color.FromArgb(254, 243, 199), 1200);
+                    return;
+                }
                 btnScanPacks.Enabled = false;
                 try
                 {
                     using (ScanProgressDialog dlg = new ScanProgressDialog(_comm))
                     {
-                        dlg.ShowDialog(this);
+                        DialogResult dr = dlg.ShowDialog(this);
+                        if (dr == DialogResult.OK && dlg.SelectedSlaveId.HasValue)
+                        {
+                            byte selectedId = dlg.SelectedSlaveId.Value;
+                            if (_comm.TargetSlaveId != selectedId)
+                            {
+                                _hasMasterTelemetryReceived = false;
+                                ClearMasterTelemetryDisplay();
+                                _comm.NotifyContextReset();
+                            }
+                            _isUpdatingUi = true;
+                            try
+                            {
+                                numSpecificId.Value = selectedId;
+                            }
+                            finally
+                            {
+                                _isUpdatingUi = false;
+                            }
+                            _comm.TargetSlaveId = selectedId;
+                            _comm.SpecificId = selectedId;
+                            SavePersistentConfig();
+                            SetStatusMessage(string.Format("✓ 已切换至目标从机 ID: {0}", selectedId), true);
+                            if (_comm.PollIntervalMs == 0 && _comm.IsOpen)
+                            {
+                                _comm.TriggerSinglePoll();
+                            }
+                        }
                     }
                 }
                 finally
                 {
-                    if (!btnScanPacks.IsDisposed) btnScanPacks.Enabled = true;
+                    UpdateActionButtonsState();
                 }
             };
             flpTopRow2.Controls.Add(btnScanPacks);
@@ -908,7 +1133,7 @@ namespace BMS_Protocol_Simulator
             lblPollInterval = new Label { Text = "轮询周期:", AutoSize = true, Margin = new Padding(4, 6, 2, 0), Visible = false };
             flpTopRow2.Controls.Add(lblPollInterval);
 
-            cboPollInterval = new ComboBox { Width = 76, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 6, 0), Visible = false };
+            cboPollInterval = new NoWheelComboBox { Width = 78, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 6, 0), Visible = false };
             cboPollInterval.Items.AddRange(new object[] { "100ms", "200ms", "500ms", "1000ms", "2000ms", "手动单步" });
             cboPollInterval.SelectedIndex = 2; // 默认 500ms
             cboPollInterval.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -922,14 +1147,15 @@ namespace BMS_Protocol_Simulator
                     case 5: _comm.PollIntervalMs = 0; break; // 手动单步
                 }
                 _comm.NotifyContextReset();
+                UpdateActionButtonsState();
             };
             flpTopRow2.Controls.Add(cboPollInterval);
 
             btnPollPause = new Button { Text = "暂停轮询", Width = 72, Height = 25, Margin = new Padding(4, 2, 6, 0), Visible = false };
             btnPollPause.Click += delegate(object s, EventArgs e) {
                 _comm.IsPollingPaused = !_comm.IsPollingPaused;
-                btnPollPause.Text = _comm.IsPollingPaused ? "恢复轮询" : "暂停轮询";
-                lblStatusText.Text = _comm.IsPollingPaused ? "轮询已暂停" : "轮询已恢复运行";
+                ApplyPollPauseUiState();
+                SetStatusMessage(_comm.IsPollingPaused ? "⏸ 主机轮询已暂停" : "▶ 主机轮询已恢复运行", true);
                 if (!_comm.IsPollingPaused) _comm.NotifyContextReset();
             };
             flpTopRow2.Controls.Add(btnPollPause);
@@ -941,15 +1167,22 @@ namespace BMS_Protocol_Simulator
                     _comm.NotifyExternalPortLost("检测到串口物理连接已断开");
                     return;
                 }
-                if (!_comm.IsOpen) { MessageBox.Show("请先打开串口再执行单步轮询！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                if (!_comm.IsOpen)
+                {
+                    SetStatusMessage("⚠️ 请先打开串口再执行单步轮询", true);
+                    FlashControlColor(btnConnect, Color.FromArgb(254, 243, 199), 1200);
+                    return;
+                }
                 _comm.TriggerSinglePoll();
+                SetStatusMessage(string.Format("▶ 已触发单步轮询 (目标从机 ID:{0})", _comm.TargetSlaveId), true);
+                FlashControlColor(btnSinglePoll, Color.FromArgb(209, 250, 229), 600);
             };
             flpTopRow2.Controls.Add(btnSinglePoll);
 
             lblPollProfile = new Label { Text = "档位:", AutoSize = true, Margin = new Padding(2, 6, 2, 0), Visible = false };
             flpTopRow2.Controls.Add(lblPollProfile);
 
-            cboPollProfile = new ComboBox { Width = 64, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 6, 0), Visible = false };
+            cboPollProfile = new NoWheelComboBox { Width = 64, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 6, 0), Visible = false };
             cboPollProfile.Items.AddRange(new object[] { "标准", "全量" });
             cboPollProfile.SelectedIndex = 0;
             cboPollProfile.SelectedIndexChanged += delegate(object s, EventArgs e) {
@@ -959,9 +1192,9 @@ namespace BMS_Protocol_Simulator
                     if (!_isUpdatingUi)
                     {
                         _comm.NotifyContextReset();
-                        lblStatusText.Text = (_comm.MasterPollProfile == PollProfile.Full)
+                        SetStatusMessage((_comm.MasterPollProfile == PollProfile.Full)
                             ? "轮询档位已切换为 [全量]（包含身份/全量寄存器/扩展诊断）"
-                            : "轮询档位已切换为 [标准]（高频核心遥测与电芯电压）";
+                            : "轮询档位已切换为 [标准]（高频核心遥测与电芯电压）", false);
                     }
                 }
             };
@@ -1113,8 +1346,8 @@ namespace BMS_Protocol_Simulator
             numMaxDisI = CreateBoundNumeric(1, 0, 1000, 5M, 100M);
             grid.Controls.Add(numMaxDisI, 3, 4);
 
-            // 行 5: 最高温度 (°C) / 循环次数 (次)
-            grid.Controls.Add(createLbl("最高温度 (°C):"), 0, 5);
+            // 行 5: 最高温度 (℃) / 循环次数 (次)
+            grid.Controls.Add(createLbl("最高温度 (℃):"), 0, 5);
             numTemp = CreateBoundNumeric(1, -50, 150, 1M, 28M);
             grid.Controls.Add(numTemp, 1, 5);
 
@@ -1141,10 +1374,11 @@ namespace BMS_Protocol_Simulator
                 Margin = new Padding(2, 2, 4, 2)
             };
             btnProfile3KU.Click += delegate(object s, EventArgs e) {
+                SaveUndoResetSnapshot();
                 _model.ApplyProfile("3KU");
                 SyncModelToUI();
                 CommitAllControls();
-                lblStatusText.Text = "已应用 [24V (3KU) / 8S] 基准参数套系";
+                SetStatusMessage("已应用 [24V (3KU) / 8S] 基准参数套系", true);
                 SavePersistentConfig();
             };
 
@@ -1156,10 +1390,11 @@ namespace BMS_Protocol_Simulator
                 Margin = new Padding(2, 2, 6, 2)
             };
             btnProfile6KU.Click += delegate(object s, EventArgs e) {
+                SaveUndoResetSnapshot();
                 _model.ApplyProfile("6KU");
                 SyncModelToUI();
                 CommitAllControls();
-                lblStatusText.Text = "已应用 [48V (6KU) / 16S] 基准参数套系";
+                SetStatusMessage("已应用 [48V (6KU) / 16S] 基准参数套系", true);
                 SavePersistentConfig();
             };
 
@@ -1171,7 +1406,7 @@ namespace BMS_Protocol_Simulator
             };
             lblCellCount.MouseDown += onBlankMouseDown;
 
-            cboCellCount = new ComboBox
+            cboCellCount = new NoWheelComboBox
             {
                 Width = 88,
                 DropDownStyle = ComboBoxStyle.DropDownList,
@@ -1278,9 +1513,9 @@ namespace BMS_Protocol_Simulator
                 };
 
                 innerTb.TextChanged += delegate(object s, EventArgs e) {
-                    if (!_isUpdatingUi)
+                    if (!_isUpdatingUi && !num.ReadOnly)
                     {
-                        _isDirty[num] = true;
+                        SetNumericDirtyState(num, true);
                     }
                 };
 
@@ -1301,9 +1536,9 @@ namespace BMS_Protocol_Simulator
             }
 
             num.ValueChanged += delegate(object s, EventArgs e) {
-                if (!_isUpdatingUi)
+                if (!_isUpdatingUi && !num.ReadOnly)
                 {
-                    _isDirty[num] = true;
+                    SetNumericDirtyState(num, true);
                 }
             };
 
@@ -1354,7 +1589,7 @@ namespace BMS_Protocol_Simulator
                     }
                     tb.SelectionLength = 0;
                 }
-                _isDirty[num] = false;
+                SetNumericDirtyState(num, false);
             }
             finally
             {
@@ -1553,16 +1788,19 @@ namespace BMS_Protocol_Simulator
             }
 
             _committedValues[num] = targetVal;
-            _isDirty[num] = false;
-
             blockedByProtection = ApplyCommittedValueToModel(num);
             if (!blockedByProtection)
             {
                 FlashControlColor(num, Color.FromArgb(198, 246, 213));
+                SetNumericDirtyState(num, false);
                 if (updateStatusOnSuccess)
                 {
                     lblStatusText.Text = "✓ 数值已提交生效";
                 }
+            }
+            else
+            {
+                SetNumericDirtyState(num, false);
             }
             return true;
         }
@@ -1591,7 +1829,7 @@ namespace BMS_Protocol_Simulator
                 if (num == null) continue;
                 if (!num.Enabled)
                 {
-                    _isDirty[num] = false;
+                    SetNumericDirtyState(num, false);
                     continue;
                 }
 
@@ -1710,12 +1948,45 @@ namespace BMS_Protocol_Simulator
             return false;
         }
 
+        private void SetNumericDirtyState(NumericUpDown num, bool dirty)
+        {
+            if (num == null) return;
+            _isDirty[num] = dirty;
+            if (dirty)
+            {
+                Color dirtyBg = Color.FromArgb(254, 249, 195);
+                Timer tmr;
+                if (_flashTimers.TryGetValue(num, out tmr) && tmr != null)
+                {
+                    tmr.Stop();
+                }
+                num.BackColor = dirtyBg;
+                TextBox tb = GetInnerTextBox(num);
+                if (tb != null) tb.BackColor = dirtyBg;
+            }
+            else
+            {
+                Timer tmr;
+                bool flashing = (_flashTimers.TryGetValue(num, out tmr) && tmr != null && tmr.Enabled);
+                if (!flashing)
+                {
+                    num.BackColor = SystemColors.Window;
+                    TextBox tb = GetInnerTextBox(num);
+                    if (tb != null) tb.BackColor = SystemColors.Window;
+                }
+            }
+        }
+
         private void FlashControlColor(Control ctrl, Color color, int intervalMs = 1200)
         {
             if (ctrl == null || ctrl.IsDisposed) return;
 
-            Color defaultBg = (ctrl is NumericUpDown || ctrl is TextBox) ? SystemColors.Window : SystemColors.Control;
+            Color defaultBg = (ctrl is NumericUpDown || ctrl is TextBox || ctrl is ComboBox) ? SystemColors.Window : SystemColors.Control;
 
+            if (ctrl is Button)
+            {
+                ((Button)ctrl).UseVisualStyleBackColor = false;
+            }
             ctrl.BackColor = color;
             if (ctrl is NumericUpDown)
             {
@@ -1730,7 +2001,15 @@ namespace BMS_Protocol_Simulator
                     tmr.Stop();
                     if (!ctrl.IsDisposed)
                     {
+                        if (ctrl is NumericUpDown && _isDirty.ContainsKey((NumericUpDown)ctrl) && _isDirty[(NumericUpDown)ctrl])
+                        {
+                            return;
+                        }
                         ctrl.BackColor = defaultBg;
+                        if (ctrl is Button)
+                        {
+                            ((Button)ctrl).UseVisualStyleBackColor = true;
+                        }
                         if (ctrl is NumericUpDown)
                         {
                             TextBox tb = GetInnerTextBox((NumericUpDown)ctrl);
@@ -1744,6 +2023,25 @@ namespace BMS_Protocol_Simulator
             _flashTimers[ctrl].Interval = intervalMs;
             _flashTimers[ctrl].Stop();
             _flashTimers[ctrl].Start();
+        }
+
+        private bool IsEditableTextFocused()
+        {
+            Control active = this.ActiveControl;
+            if (active is ContainerControl)
+            {
+                Control inner = ((ContainerControl)active).ActiveControl;
+                if (inner != null) active = inner;
+            }
+            if (active is TextBoxBase)
+            {
+                return !((TextBoxBase)active).ReadOnly;
+            }
+            if (active is NumericUpDown)
+            {
+                return !((NumericUpDown)active).ReadOnly;
+            }
+            return false;
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1762,6 +2060,51 @@ namespace BMS_Protocol_Simulator
                     return true;
                 }
             }
+
+            if (!IsEditableTextFocused())
+            {
+                if (keyData == Keys.F5)
+                {
+                    BtnConnect_Click(this, EventArgs.Empty);
+                    return true;
+                }
+                if (keyData == Keys.F6)
+                {
+                    if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && btnPollPause != null && btnPollPause.Enabled)
+                    {
+                        btnPollPause.PerformClick();
+                    }
+                    return true;
+                }
+                if (keyData == Keys.F7)
+                {
+                    if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && btnSinglePoll != null)
+                    {
+                        btnSinglePoll.PerformClick();
+                    }
+                    return true;
+                }
+                if (keyData == (Keys.Control | Keys.E))
+                {
+                    if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller)
+                    {
+                        if (btnExportReport != null && btnExportReport.Enabled)
+                        {
+                            ExportMasterReport();
+                        }
+                        else
+                        {
+                            SetStatusMessage("暂无可导出的抓包数据", true);
+                        }
+                    }
+                    else
+                    {
+                        BtnExportLog_Click(this, EventArgs.Empty);
+                    }
+                    return true;
+                }
+            }
+
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -1819,14 +2162,36 @@ namespace BMS_Protocol_Simulator
                 Margin = new Padding(2, 1, 4, 1)
             };
             btnPresetClear.Click += delegate(object s, EventArgs e) {
+                SaveUndoResetSnapshot();
                 _model.RestoreNormalOperation(
                     _userConfiguredMaxChgI > 0 ? _userConfiguredMaxChgI : 100.0,
                     _userConfiguredMaxDisI > 0 ? _userConfiguredMaxDisI : 100.0);
                 SyncModelToUI();
-                lblStatusText.Text = "已清除所有告警与保护跳闸标志，并恢复充放电使能与限流";
+                SetStatusMessage("已清除所有告警与保护跳闸标志，并恢复充放电使能与限流", true);
+            };
+
+            btnUndoReset = new Button
+            {
+                Text = "撤销重置",
+                Width = 84,
+                Height = 25,
+                Margin = new Padding(4, 1, 4, 1),
+                Enabled = false
+            };
+            btnUndoReset.Click += delegate(object s, EventArgs e) {
+                if (_lastPresetUndo == null) return;
+                _model.RestoreSnapshot(_lastPresetUndo);
+                _userConfiguredMaxChgI = _lastPresetUndoMaxChgI;
+                _userConfiguredMaxDisI = _lastPresetUndoMaxDisI;
+                _lastPresetUndo = null;
+                btnUndoReset.Enabled = false;
+                SyncModelToUI();
+                SavePersistentConfig();
+                SetStatusMessage("✓ 已撤销上次参数重置并还原状态", true);
             };
 
             flpQuickPresets.Controls.Add(btnPresetClear);
+            flpQuickPresets.Controls.Add(btnUndoReset);
             mainFlags.Controls.Add(flpQuickPresets, 0, 0);
 
             // ── 1. 状态位 ──
@@ -1929,51 +2294,51 @@ namespace BMS_Protocol_Simulator
             gbStatus.Controls.Add(flpStatus);
             mainFlags.Controls.Add(gbStatus, 0, 1);
 
-            // ── 2. 警告位 ──
+            // ── 2. 告警位 ──
             GroupBox gbWarn = new GroupBox();
-            gbWarn.Text = "警告状态";
+            gbWarn.Text = "告警状态";
             gbWarn.Dock = DockStyle.Fill;
 
             FlowLayoutPanel flpWarn = new FlowLayoutPanel();
             flpWarn.Dock = DockStyle.Fill;
             flpWarn.AutoScroll = true;
 
-            chkWarnSingleOv = new CheckBox(); chkWarnSingleOv.Text = "单体过压警告"; chkWarnSingleOv.AutoSize = true; chkWarnSingleOv.Margin = new Padding(6);
+            chkWarnSingleOv = new CheckBox(); chkWarnSingleOv.Text = "单体过压告警"; chkWarnSingleOv.AutoSize = true; chkWarnSingleOv.Margin = new Padding(6);
             chkWarnSingleOv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnSingleOv.Checked; lock (_model.SyncRoot) { _model.WarnSingleOverVolt = v; } }
             };
 
-            chkWarnSingleUv = new CheckBox(); chkWarnSingleUv.Text = "单体欠压警告"; chkWarnSingleUv.AutoSize = true; chkWarnSingleUv.Margin = new Padding(6);
+            chkWarnSingleUv = new CheckBox(); chkWarnSingleUv.Text = "单体欠压告警"; chkWarnSingleUv.AutoSize = true; chkWarnSingleUv.Margin = new Padding(6);
             chkWarnSingleUv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnSingleUv.Checked; lock (_model.SyncRoot) { _model.WarnSingleUnderVolt = v; } }
             };
 
-            chkWarnGlobalOv = new CheckBox(); chkWarnGlobalOv.Text = "组端过压警告"; chkWarnGlobalOv.AutoSize = true; chkWarnGlobalOv.Margin = new Padding(6);
+            chkWarnGlobalOv = new CheckBox(); chkWarnGlobalOv.Text = "组端过压告警"; chkWarnGlobalOv.AutoSize = true; chkWarnGlobalOv.Margin = new Padding(6);
             chkWarnGlobalOv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnGlobalOv.Checked; lock (_model.SyncRoot) { _model.WarnGlobalOverVolt = v; } }
             };
 
-            chkWarnGlobalUv = new CheckBox(); chkWarnGlobalUv.Text = "组端欠压警告"; chkWarnGlobalUv.AutoSize = true; chkWarnGlobalUv.Margin = new Padding(6);
+            chkWarnGlobalUv = new CheckBox(); chkWarnGlobalUv.Text = "组端欠压告警"; chkWarnGlobalUv.AutoSize = true; chkWarnGlobalUv.Margin = new Padding(6);
             chkWarnGlobalUv.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnGlobalUv.Checked; lock (_model.SyncRoot) { _model.WarnGlobalUnderVolt = v; } }
             };
 
-            chkWarnOc = new CheckBox(); chkWarnOc.Text = "充放电过流警告"; chkWarnOc.AutoSize = true; chkWarnOc.Margin = new Padding(6);
+            chkWarnOc = new CheckBox(); chkWarnOc.Text = "充放电过流告警"; chkWarnOc.AutoSize = true; chkWarnOc.Margin = new Padding(6);
             chkWarnOc.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnOc.Checked; lock (_model.SyncRoot) { _model.WarnOverCurrent = v; } }
             };
 
-            chkWarnHt = new CheckBox(); chkWarnHt.Text = "高温警告"; chkWarnHt.AutoSize = true; chkWarnHt.Margin = new Padding(6);
+            chkWarnHt = new CheckBox(); chkWarnHt.Text = "高温告警"; chkWarnHt.AutoSize = true; chkWarnHt.Margin = new Padding(6);
             chkWarnHt.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnHt.Checked; lock (_model.SyncRoot) { _model.WarnHighTemp = v; } }
             };
 
-            chkWarnLt = new CheckBox(); chkWarnLt.Text = "低温警告"; chkWarnLt.AutoSize = true; chkWarnLt.Margin = new Padding(6);
+            chkWarnLt = new CheckBox(); chkWarnLt.Text = "低温告警"; chkWarnLt.AutoSize = true; chkWarnLt.Margin = new Padding(6);
             chkWarnLt.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) { bool v = chkWarnLt.Checked; lock (_model.SyncRoot) { _model.WarnLowTemp = v; } }
             };
 
-            chkWarnVoltDiff = new CheckBox(); chkWarnVoltDiff.Text = "电芯压差过大"; chkWarnVoltDiff.AutoSize = true; chkWarnVoltDiff.Margin = new Padding(6);
+            chkWarnVoltDiff = new CheckBox(); chkWarnVoltDiff.Text = "电芯压差过大告警"; chkWarnVoltDiff.AutoSize = true; chkWarnVoltDiff.Margin = new Padding(6);
             chkWarnVoltDiff.CheckedChanged += delegate(object s, EventArgs e) {
                 if (!_isUpdatingUi) {
                     bool v = chkWarnVoltDiff.Checked;
@@ -2139,7 +2504,7 @@ namespace BMS_Protocol_Simulator
             lblRxCount = new Label(); lblRxCount.Text = "RX: 0"; lblRxCount.AutoSize = true; lblRxCount.Margin = new Padding(2, 4, 6, 0);
             lblTxCount = new Label(); lblTxCount.Text = "TX: 0"; lblTxCount.AutoSize = true; lblTxCount.Margin = new Padding(2, 4, 6, 0);
             lblErrCount = new Label(); lblErrCount.Text = "错误: 0"; lblErrCount.AutoSize = true; lblErrCount.Margin = new Padding(2, 4, 6, 0);
-            lblLatency = new Label(); lblLatency.Text = "时延: - ms"; lblLatency.AutoSize = true; lblLatency.Margin = new Padding(2, 4, 8, 0);
+            lblLatency = new Label(); lblLatency.Text = "时延: -- ms"; lblLatency.AutoSize = true; lblLatency.Margin = new Padding(2, 4, 8, 0);
 
             chkFilterAlarmOnly = new CheckBox
             {
@@ -2147,6 +2512,7 @@ namespace BMS_Protocol_Simulator
                 AutoSize = true,
                 Margin = new Padding(4, 3, 4, 0)
             };
+            chkFilterAlarmOnly.CheckedChanged += delegate(object s, EventArgs e) { RebuildSlaveLogFromCache(); };
 
             Label lblFilterKw = new Label
             {
@@ -2160,6 +2526,13 @@ namespace BMS_Protocol_Simulator
                 Width = 90,
                 Margin = new Padding(2, 1, 2, 0),
                 Font = _uiFont8
+            };
+            txtLogFilter.TextChanged += delegate(object s, EventArgs e) {
+                if (_logFilterDebounceTimer != null)
+                {
+                    _logFilterDebounceTimer.Stop();
+                    _logFilterDebounceTimer.Start();
+                }
             };
 
             flpStats.Controls.AddRange(new Control[] {
@@ -2177,6 +2550,24 @@ namespace BMS_Protocol_Simulator
             rtbLog.WordWrap = false;
             rtbLog.HideSelection = false;
             rtbLog.MouseDoubleClick += RtbLog_MouseDoubleClick;
+            rtbLog.MouseDown += RtbLog_MouseDown;
+
+            _logContextMenu = new ContextMenuStrip();
+            ToolStripMenuItem mnuLogDissect = new ToolStripMenuItem("深度解剖此帧");
+            mnuLogDissect.Click += delegate(object s, EventArgs e) { DissectLogLineAtSelection(); };
+            ToolStripMenuItem mnuLogCopyHex = new ToolStripMenuItem("复制完整 HEX");
+            mnuLogCopyHex.Click += delegate(object s, EventArgs e) { CopyLogLineHexAtSelection(); };
+            ToolStripMenuItem mnuLogCopyText = new ToolStripMenuItem("复制文本/摘要");
+            mnuLogCopyText.Click += delegate(object s, EventArgs e) { CopyLogTextAtSelection(); };
+            _logContextMenu.Items.AddRange(new ToolStripItem[] { mnuLogDissect, mnuLogCopyHex, mnuLogCopyText });
+            _logContextMenu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) {
+                string line = GetLogLineAtSelection();
+                bool hasLine = !string.IsNullOrEmpty(line);
+                mnuLogDissect.Enabled = hasLine;
+                mnuLogCopyHex.Enabled = hasLine && ExtractHexFromLogLine(line).Length > 0;
+                mnuLogCopyText.Enabled = (rtbLog != null && (rtbLog.SelectionLength > 0 || hasLine));
+            };
+            rtbLog.ContextMenuStrip = _logContextMenu;
             pnlMon.Controls.Add(rtbLog, 0, 1);
 
             // 底部操作栏
@@ -2188,20 +2579,47 @@ namespace BMS_Protocol_Simulator
 
             chkAutoScroll = new CheckBox(); chkAutoScroll.Text = "自动滚屏"; chkAutoScroll.Checked = true; chkAutoScroll.AutoSize = true; chkAutoScroll.Margin = new Padding(2, 5, 6, 0);
             chkShowTime = new CheckBox(); chkShowTime.Text = "显示时间"; chkShowTime.Checked = true; chkShowTime.AutoSize = true; chkShowTime.Margin = new Padding(2, 5, 6, 0);
+            chkShowTime.CheckedChanged += delegate(object s, EventArgs e) { RebuildSlaveLogFromCache(); };
             chkShowHex = new CheckBox(); chkShowHex.Text = "显示HEX"; chkShowHex.Checked = true; chkShowHex.AutoSize = true; chkShowHex.Margin = new Padding(2, 5, 6, 0);
-
-            btnClearLog = new Button(); btnClearLog.Text = "清空"; btnClearLog.Width = 54; btnClearLog.Height = 25; btnClearLog.Margin = new Padding(2, 1, 4, 0);
-            btnClearLog.Click += delegate(object s, EventArgs e) {
-                rtbLog.Clear();
-                _comm.ResetStatistics();
-                UpdateStatsLabels();
-            };
+            chkShowHex.CheckedChanged += delegate(object s, EventArgs e) { RebuildSlaveLogFromCache(); };
 
             btnExportLog = new Button(); btnExportLog.Text = "导出日志"; btnExportLog.Width = 70; btnExportLog.Height = 25; btnExportLog.Margin = new Padding(2, 1, 4, 0);
             btnExportLog.Click += BtnExportLog_Click;
 
+            btnClearLog = new Button(); btnClearLog.Text = "清空"; btnClearLog.Width = 54; btnClearLog.Height = 25; btnClearLog.Margin = new Padding(14, 1, 4, 0);
+            btnClearLog.Click += delegate(object s, EventArgs e) {
+                bool hasData = (rtbLog != null && rtbLog.TextLength > 0) ||
+                               (_slaveLogCache.Count > 0) ||
+                               (_comm != null && (_comm.RxCount > 0 || _comm.TxCount > 0 || _comm.ErrorCount > 0));
+                if (!hasData)
+                {
+                    SetStatusMessage("当前监视日志已为空", false);
+                    return;
+                }
+                if (!_clearLogArmed)
+                {
+                    _clearLogArmed = true;
+                    btnClearLog.Text = "确认清空?";
+                    btnClearLog.Width = 76;
+                    btnClearLog.UseVisualStyleBackColor = false;
+                    btnClearLog.BackColor = Color.FromArgb(254, 202, 202);
+                    if (_clearLogConfirmTimer != null)
+                    {
+                        _clearLogConfirmTimer.Stop();
+                        _clearLogConfirmTimer.Start();
+                    }
+                    return;
+                }
+                DisarmClearLogButton();
+                _slaveLogCache.Clear();
+                rtbLog.Clear();
+                _comm.ResetStatistics();
+                UpdateStatsLabels();
+                SetStatusMessage("已清空从机通信日志与统计计数", false);
+            };
+
             flpLogTools.Controls.AddRange(new Control[] {
-                chkAutoScroll, chkShowTime, chkShowHex, btnClearLog, btnExportLog
+                chkAutoScroll, chkShowTime, chkShowHex, btnExportLog, btnClearLog
             });
             pnlMon.Controls.Add(flpLogTools, 0, 2);
 
@@ -2217,7 +2635,7 @@ namespace BMS_Protocol_Simulator
             tabMasterRight.Visible = false;
 
             // ── Tab 1: 实时抓包流 ──
-            TabPage tabCapture = new TabPage("实时抓包流");
+            TabPage tabCapture = new TabPage("实时抓包流 (双击行深度解剖)");
             TableLayoutPanel pnlCap = new TableLayoutPanel();
             pnlCap.Dock = DockStyle.Fill;
             pnlCap.RowCount = 2;
@@ -2236,27 +2654,78 @@ namespace BMS_Protocol_Simulator
             FlowLayoutPanel flpCapRow1 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Font = _uiFont85, Margin = new Padding(0), Padding = new Padding(2, 2, 2, 0) };
             lblCaptureStats = new Label { Text = "总帧:0 | 异常:0 | 丢弃:0", AutoSize = true, Margin = new Padding(2, 4, 8, 0) };
             chkCaptureAutoScroll = new CheckBox { Text = "自动滚屏", AutoSize = true, Checked = true, Margin = new Padding(4, 3, 6, 0) };
-            btnClearCapture = new Button { Text = "清空", Width = 50, Height = 23, Margin = new Padding(2, 0, 4, 0) };
+            chkCaptureAutoScroll.CheckedChanged += delegate(object s, EventArgs e) {
+                if (chkCaptureAutoScroll.Checked && dgvCapture != null && !dgvCapture.IsDisposed)
+                {
+                    bool needRedraw = dgvCapture.Rows.Count > 2000;
+                    if (needRedraw && dgvCapture.IsHandleCreated)
+                    {
+                        SendMessage(dgvCapture.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+                    }
+                    try
+                    {
+                        while (dgvCapture.Rows.Count > 2000)
+                        {
+                            dgvCapture.Rows.RemoveAt(0);
+                        }
+                        if (dgvCapture.Rows.Count > 0)
+                        {
+                            dgvCapture.FirstDisplayedScrollingRowIndex = dgvCapture.Rows.Count - 1;
+                        }
+                    }
+                    finally
+                    {
+                        if (needRedraw && dgvCapture.IsHandleCreated)
+                        {
+                            SendMessage(dgvCapture.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                            dgvCapture.Invalidate();
+                        }
+                    }
+                }
+            };
+            btnClearCapture = new Button { Text = "清空", Width = 50, Height = 23, Margin = new Padding(16, 0, 4, 0) };
             btnClearCapture.Click += delegate(object s, EventArgs e) {
+                bool hasData = (_comm != null && _comm.CaptureBuffer.TotalWritten > 0) || (dgvCapture != null && dgvCapture.Rows.Count > 0);
+                if (!hasData)
+                {
+                    SetStatusMessage("当前抓包流已为空", false);
+                    return;
+                }
+                if (!_clearCaptureArmed)
+                {
+                    _clearCaptureArmed = true;
+                    btnClearCapture.Text = "确认清空?";
+                    btnClearCapture.Width = 76;
+                    btnClearCapture.UseVisualStyleBackColor = false;
+                    btnClearCapture.BackColor = Color.FromArgb(254, 202, 202);
+                    if (_clearCaptureConfirmTimer != null)
+                    {
+                        _clearCaptureConfirmTimer.Stop();
+                        _clearCaptureConfirmTimer.Start();
+                    }
+                    return;
+                }
+                DisarmClearCaptureButton();
                 if (_comm != null)
                 {
                     _comm.ClearMasterCapture();
                     _comm.ResetStatistics();
                 }
                 _lastCaptureSeqId = 0;
+                _hasUnexportedCaptures = false;
                 if (dgvCapture != null) dgvCapture.Rows.Clear();
                 UpdateCaptureStatsLabels();
                 UpdateStatsLabels();
+                UpdateActionButtonsState();
+                SetStatusMessage("已清空主机抓包记录与统计计数", false);
             };
-            btnExportCaptureReport = new Button { Text = "导出报告", Width = 70, Height = 23, Margin = new Padding(2, 0, 2, 0) };
-            btnExportCaptureReport.Click += delegate(object s, EventArgs e) { ExportMasterReport(); };
-            flpCapRow1.Controls.AddRange(new Control[] { lblCaptureStats, chkCaptureAutoScroll, btnClearCapture, btnExportCaptureReport });
+            flpCapRow1.Controls.AddRange(new Control[] { lblCaptureStats, chkCaptureAutoScroll, btnClearCapture });
 
             FlowLayoutPanel flpCapRow2 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Font = _uiFont85, Margin = new Padding(0), Padding = new Padding(2, 2, 2, 0) };
             chkCaptureErrOnly = new CheckBox { Text = "仅看异常", AutoSize = true, Margin = new Padding(2, 3, 6, 0) };
             chkCaptureErrOnly.CheckedChanged += delegate(object s, EventArgs e) { RebuildCaptureGridFromBuffer(); };
 
-            cboCaptureProtoFilter = new ComboBox { Width = 98, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 0, 6, 0) };
+            cboCaptureProtoFilter = new NoWheelComboBox { Width = 98, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 0, 6, 0) };
             cboCaptureProtoFilter.Items.AddRange(new object[] { "全部", "CVTE", "GROWATT", "VOLTRONIC", "PYLONTECH", "SHENGYANG", "JBD" });
             cboCaptureProtoFilter.SelectedIndex = 0;
             cboCaptureProtoFilter.SelectedIndexChanged += delegate(object s, EventArgs e) { RebuildCaptureGridFromBuffer(); };
@@ -2301,6 +2770,25 @@ namespace BMS_Protocol_Simulator
             AddCaptureColumn("HEX", 20f);
             AddCaptureColumn("摘要/异常", 21f);
             dgvCapture.CellDoubleClick += DgvCapture_CellDoubleClick;
+            dgvCapture.KeyDown += DgvCapture_KeyDown;
+            dgvCapture.CellMouseDown += DgvCapture_CellMouseDown;
+
+            _captureContextMenu = new ContextMenuStrip();
+            ToolStripMenuItem mnuCapDissect = new ToolStripMenuItem("深度解剖此帧 (Enter)");
+            mnuCapDissect.Click += delegate(object s, EventArgs e) { DissectSelectedCaptureRow(); };
+            ToolStripMenuItem mnuCapCopyHex = new ToolStripMenuItem("复制完整 HEX (Ctrl+C)");
+            mnuCapCopyHex.Click += delegate(object s, EventArgs e) { CopySelectedCaptureHex(); };
+            ToolStripMenuItem mnuCapCopySum = new ToolStripMenuItem("复制摘要");
+            mnuCapCopySum.Click += delegate(object s, EventArgs e) { CopySelectedCaptureSummary(); };
+            _captureContextMenu.Items.AddRange(new ToolStripItem[] { mnuCapDissect, mnuCapCopyHex, mnuCapCopySum });
+            _captureContextMenu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) {
+                CaptureRecord rec = GetSelectedCaptureRecord();
+                mnuCapDissect.Enabled = (rec != null);
+                mnuCapCopyHex.Enabled = (rec != null && rec.RawBytes != null && rec.RawBytes.Length > 0);
+                mnuCapCopySum.Enabled = (rec != null);
+            };
+            dgvCapture.ContextMenuStrip = _captureContextMenu;
+
             pnlCap.Controls.Add(dgvCapture, 0, 1);
             tabCapture.Controls.Add(pnlCap);
 
@@ -2313,6 +2801,43 @@ namespace BMS_Protocol_Simulator
             parent.Controls.Add(tabMasterRight);
         }
 
+        private void SetupToolTips()
+        {
+            _toolTip = new ToolTip
+            {
+                AutoPopDelay = 12000,
+                InitialDelay = 400,
+                ReshowDelay = 200,
+                ShowAlways = true
+            };
+            if (cboLineFormat != null) _toolTip.SetToolTip(cboLineFormat, "串口线规（数据位-校验位-停止位），例如 8-N-1 / 8-E-1 / 8-O-1");
+            if (cboPollProfile != null) _toolTip.SetToolTip(cboPollProfile, "主机轮询档位：标准（高频核心遥测）/ 全量（含身份/电芯/扩展诊断）；圣阳协议无差异");
+            if (btnProfile3KU != null) _toolTip.SetToolTip(btnProfile3KU, "一键应用 24V (3KU / 8S) 基准参数套系");
+            if (btnProfile6KU != null) _toolTip.SetToolTip(btnProfile6KU, "一键应用 48V (6KU / 16S) 基准参数套系");
+            if (chkAutoAdapt != null) _toolTip.SetToolTip(chkAutoAdapt, "从机模式下收到外部逆变器报文时自动匹配通信协议（保持当前电压与串数）");
+            if (txtLogFilter != null) _toolTip.SetToolTip(txtLogFilter, "输入关键字过滤从机日志（150ms 防抖无损重绘）");
+            if (txtCaptureFilter != null) _toolTip.SetToolTip(txtCaptureFilter, "输入关键字过滤主机抓包流（支持协议、HEX、摘要与异常原因）");
+            if (btnClearLog != null) _toolTip.SetToolTip(btnClearLog, "两步点击清空从机日志与 RX/TX/错误计数");
+            if (btnClearCapture != null) _toolTip.SetToolTip(btnClearCapture, "两步点击清空主机抓包记录与统计计数");
+            if (chkReplyAllIds != null) _toolTip.SetToolTip(chkReplyAllIds, "勾选后从机将应答总线上任意地址的查询帧");
+            if (numSpecificId != null) _toolTip.SetToolTip(numSpecificId, "从机本机地址或主机轮询目标从机 ID（Modbus 支持 0~247）");
+            if (chkSimSilence != null) _toolTip.SetToolTip(chkSimSilence, "故障注入：开启后从机静默不回传任何应答帧");
+            if (chkSimCrcErr != null) _toolTip.SetToolTip(chkSimCrcErr, "故障注入：在从机应答帧中故意注入校验错误");
+            if (cboSimDelay != null) _toolTip.SetToolTip(cboSimDelay, "故障注入：附加从机应答延时，用于测试主机超时容限");
+            if (cboCellDelta != null) _toolTip.SetToolTip(cboCellDelta, "设定电芯最高/最低压差拉偏（自动模式常态 20mV，勾选压差告警注入 240mV）");
+            if (btnScanPacks != null) _toolTip.SetToolTip(btnScanPacks, "扫描总线在线从机地址并在弹窗内选择切换");
+            if (cboPollInterval != null) _toolTip.SetToolTip(cboPollInterval, "设定主机轮询周期，或切换为手动单步模式");
+            if (btnPollPause != null) _toolTip.SetToolTip(btnPollPause, "暂停或恢复周期轮询 (快捷键 F6)");
+            if (btnSinglePoll != null) _toolTip.SetToolTip(btnSinglePoll, "立即发送一帧单步轮询查询 (快捷键 F7)");
+            if (btnExportReport != null) _toolTip.SetToolTip(btnExportReport, "导出主机轮询遥测与抓包诊断报告 (快捷键 Ctrl+E)");
+            if (cboCellCount != null) _toolTip.SetToolTip(cboCellCount, "设定电芯串联节数 (8S / 15S / 16S)，不强制改动总电压");
+            if (chkFilterAlarmOnly != null) _toolTip.SetToolTip(chkFilterAlarmOnly, "仅显示包含告警提示或保护跳闸的报文日志");
+            if (chkCaptureErrOnly != null) _toolTip.SetToolTip(chkCaptureErrOnly, "仅显示超时、校验错误、异常码或解码失败记录");
+            if (cboCaptureProtoFilter != null) _toolTip.SetToolTip(cboCaptureProtoFilter, "按协议筛选抓包流记录");
+            if (btnExportLog != null) _toolTip.SetToolTip(btnExportLog, "导出当前从机监视日志文本 (快捷键 Ctrl+E)");
+            if (btnUndoReset != null) _toolTip.SetToolTip(btnUndoReset, "撤销最近一次 3KU / 6KU / 全清恢复 参数重置");
+        }
+
         private void AddCaptureColumn(string header, float weight)
         {
             DataGridViewTextBoxColumn col = new DataGridViewTextBoxColumn();
@@ -2322,15 +2847,309 @@ namespace BMS_Protocol_Simulator
             dgvCapture.Columns.Add(col);
         }
 
-        private void DgvCapture_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        private CaptureRecord GetSelectedCaptureRecord()
         {
-            if (dgvCapture == null || e.RowIndex < 0 || e.RowIndex >= dgvCapture.Rows.Count) return;
-            CaptureRecord rec = dgvCapture.Rows[e.RowIndex].Tag as CaptureRecord;
+            if (dgvCapture == null || dgvCapture.SelectedRows.Count == 0) return null;
+            return dgvCapture.SelectedRows[0].Tag as CaptureRecord;
+        }
+
+        private void DissectSelectedCaptureRow()
+        {
+            CaptureRecord rec = GetSelectedCaptureRecord();
             if (rec == null) return;
             string report = ProtocolDissector.DissectCaptureRecord(rec);
             using (FrameInspectorDialog dlg = new FrameInspectorDialog(report))
             {
                 dlg.ShowDialog(this);
+            }
+        }
+
+        private void CopySelectedCaptureHex()
+        {
+            CaptureRecord rec = GetSelectedCaptureRecord();
+            if (rec == null) return;
+            string hex = CaptureReportExporter.FormatBytesHex(rec.RawBytes);
+            if (string.IsNullOrEmpty(hex))
+            {
+                SetStatusMessage("当前帧无原始 HEX 字节可复制", true);
+                return;
+            }
+            TrySetClipboardText(hex, "✓ 已复制完整 HEX 到剪贴板");
+        }
+
+        private void CopySelectedCaptureSummary()
+        {
+            CaptureRecord rec = GetSelectedCaptureRecord();
+            if (rec == null) return;
+            string sum = string.IsNullOrEmpty(rec.ErrorReason)
+                ? (rec.Summary ?? "")
+                : ((rec.Summary ?? "") + " [" + rec.ErrorReason + "]").Trim();
+            if (string.IsNullOrEmpty(sum)) sum = CaptureReportExporter.FormatBytesHex(rec.RawBytes);
+            TrySetClipboardText(sum, "✓ 已复制摘要到剪贴板");
+        }
+
+        private void DgvCapture_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (dgvCapture == null || e.RowIndex < 0 || e.RowIndex >= dgvCapture.Rows.Count) return;
+            dgvCapture.Rows[e.RowIndex].Selected = true;
+            DissectSelectedCaptureRow();
+        }
+
+        private void DgvCapture_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                DissectSelectedCaptureRow();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+            else if (e.Control && e.KeyCode == Keys.C)
+            {
+                CopySelectedCaptureHex();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        private void DgvCapture_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right && e.RowIndex >= 0 && e.RowIndex < dgvCapture.Rows.Count)
+            {
+                dgvCapture.ClearSelection();
+                dgvCapture.Rows[e.RowIndex].Selected = true;
+                if (e.ColumnIndex >= 0 && e.ColumnIndex < dgvCapture.Columns.Count)
+                {
+                    dgvCapture.CurrentCell = dgvCapture.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                }
+            }
+        }
+
+        private void RtbLog_MouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right && rtbLog != null && rtbLog.TextLength > 0 && rtbLog.SelectionLength == 0)
+            {
+                int charIdx = rtbLog.GetCharIndexFromPosition(e.Location);
+                if (charIdx >= 0 && charIdx <= rtbLog.TextLength)
+                {
+                    rtbLog.SelectionStart = charIdx;
+                    rtbLog.SelectionLength = 0;
+                }
+            }
+        }
+
+        private string GetLogLineAtSelection()
+        {
+            if (rtbLog == null || rtbLog.TextLength == 0) return "";
+            int lineIdx = rtbLog.GetLineFromCharIndex(rtbLog.SelectionStart);
+            string[] lines = rtbLog.Lines;
+            if (lines == null || lineIdx < 0 || lineIdx >= lines.Length) return "";
+            return lines[lineIdx] ?? "";
+        }
+
+        private static string ExtractHexFromLogLine(string lineText)
+        {
+            if (string.IsNullOrEmpty(lineText)) return "";
+            string trimmed = lineText.Trim();
+            int txIdx = trimmed.IndexOf("TX:");
+            int rxIdx = trimmed.IndexOf("RX:");
+            int hexStartIdx = -1;
+            if (txIdx >= 0 && (rxIdx < 0 || txIdx < rxIdx)) hexStartIdx = txIdx + 3;
+            else if (rxIdx >= 0) hexStartIdx = rxIdx + 3;
+            if (hexStartIdx < 0 || hexStartIdx >= trimmed.Length) return "";
+
+            string rest = trimmed.Substring(hexStartIdx).TrimStart();
+            string[] tokens = rest.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> hexTokens = new List<string>();
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                byte b;
+                if (tokens[i].Length == 2 && byte.TryParse(tokens[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out b))
+                {
+                    hexTokens.Add(tokens[i].ToUpperInvariant());
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return string.Join(" ", hexTokens.ToArray());
+        }
+
+        private void DissectLogLineAtSelection()
+        {
+            string lineText = GetLogLineAtSelection();
+            if (string.IsNullOrEmpty(lineText) || lineText.Trim().Length == 0) return;
+            string protName = (_comm != null && _comm.ProtocolHandler != null) ? _comm.ProtocolHandler.ProtocolName : "CVTE";
+            string report = FrameAnatomyInspector.DissectLogLine(lineText, protName);
+            using (FrameInspectorDialog dlg = new FrameInspectorDialog(report))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
+        private void CopyLogLineHexAtSelection()
+        {
+            string lineText = GetLogLineAtSelection();
+            string hex = ExtractHexFromLogLine(lineText);
+            if (string.IsNullOrEmpty(hex))
+            {
+                SetStatusMessage("当前日志行无 HEX 字节可复制", true);
+                return;
+            }
+            TrySetClipboardText(hex, "✓ 已复制日志帧 HEX 到剪贴板");
+        }
+
+        private void CopyLogTextAtSelection()
+        {
+            if (rtbLog == null) return;
+            string text = (rtbLog.SelectionLength > 0) ? rtbLog.SelectedText : GetLogLineAtSelection();
+            if (string.IsNullOrEmpty(text)) return;
+            TrySetClipboardText(text, "✓ 已复制日志文本到剪贴板");
+        }
+
+        private void TrySetClipboardText(string text, string successMsg)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                SetStatusMessage(successMsg, true);
+            }
+            catch (Exception ex)
+            {
+                SetStatusMessage("⚠️ 剪贴板写入失败: " + ex.Message, true);
+            }
+        }
+
+        private void SetStatusMessage(string msg, bool hold3s)
+        {
+            if (lblStatusText == null) return;
+            _statusHoldUntilUtc = hold3s ? DateTime.UtcNow.AddSeconds(3) : DateTime.MinValue;
+            lblStatusText.Text = msg ?? "";
+        }
+
+        private void DisarmClearLogButton()
+        {
+            _clearLogArmed = false;
+            if (_clearLogConfirmTimer != null) _clearLogConfirmTimer.Stop();
+            if (btnClearLog != null && !btnClearLog.IsDisposed)
+            {
+                btnClearLog.Text = "清空";
+                btnClearLog.Width = 54;
+                btnClearLog.BackColor = SystemColors.Control;
+                btnClearLog.UseVisualStyleBackColor = true;
+            }
+        }
+
+        private void DisarmClearCaptureButton()
+        {
+            _clearCaptureArmed = false;
+            if (_clearCaptureConfirmTimer != null) _clearCaptureConfirmTimer.Stop();
+            if (btnClearCapture != null && !btnClearCapture.IsDisposed)
+            {
+                btnClearCapture.Text = "清空";
+                btnClearCapture.Width = 50;
+                btnClearCapture.BackColor = SystemColors.Control;
+                btnClearCapture.UseVisualStyleBackColor = true;
+            }
+        }
+
+        private void SaveUndoResetSnapshot()
+        {
+            if (_model == null) return;
+            _lastPresetUndo = _model.CaptureSnapshot();
+            _lastPresetUndoMaxChgI = _userConfiguredMaxChgI;
+            _lastPresetUndoMaxDisI = _userConfiguredMaxDisI;
+            if (btnUndoReset != null) btnUndoReset.Enabled = true;
+        }
+
+        private void UpdateProfileButtonsHighlight()
+        {
+            if (_model == null) return;
+            string active;
+            lock (_model.SyncRoot) { active = _model.ActiveProfileName; }
+            bool is3Ku = string.Equals(active, "3KU", StringComparison.OrdinalIgnoreCase);
+            bool is6Ku = string.Equals(active, "6KU", StringComparison.OrdinalIgnoreCase);
+
+            if (btnProfile3KU != null)
+            {
+                btnProfile3KU.UseVisualStyleBackColor = !is3Ku;
+                btnProfile3KU.BackColor = is3Ku ? Color.FromArgb(219, 234, 254) : SystemColors.Control;
+                btnProfile3KU.Font = is3Ku ? _flagFontBold : _flagFontRegular;
+            }
+            if (btnProfile6KU != null)
+            {
+                btnProfile6KU.UseVisualStyleBackColor = !is6Ku;
+                btnProfile6KU.BackColor = is6Ku ? Color.FromArgb(219, 234, 254) : SystemColors.Control;
+                btnProfile6KU.Font = is6Ku ? _flagFontBold : _flagFontRegular;
+            }
+        }
+
+        private void ApplyPollPauseUiState()
+        {
+            bool paused = (_comm != null && _comm.IsPollingPaused);
+            if (btnPollPause != null)
+            {
+                btnPollPause.Text = paused ? "恢复轮询" : "暂停轮询";
+                if (paused)
+                {
+                    btnPollPause.UseVisualStyleBackColor = false;
+                    btnPollPause.BackColor = Color.FromArgb(254, 243, 199);
+                }
+                else
+                {
+                    btnPollPause.BackColor = SystemColors.Control;
+                    btnPollPause.UseVisualStyleBackColor = true;
+                }
+            }
+            if (lblPortStatus != null)
+            {
+                if (_comm != null && _comm.IsOpen)
+                {
+                    if (_comm.CurrentWorkMode == WorkMode.MasterPoller && paused)
+                    {
+                        lblPortStatus.Text = "⏸ 已暂停";
+                        lblPortStatus.ForeColor = Color.FromArgb(180, 83, 9);
+                    }
+                    else
+                    {
+                        lblPortStatus.Text = "● 运行中";
+                        lblPortStatus.ForeColor = Color.Green;
+                    }
+                }
+                else
+                {
+                    lblPortStatus.Text = "未连接";
+                    lblPortStatus.ForeColor = Color.Gray;
+                }
+            }
+        }
+
+        private void UpdateActionButtonsState()
+        {
+            bool isOpen = (_comm != null && _comm.IsOpen);
+            bool isMaster = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller);
+            int protIdx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+            bool isManualStep = (_comm != null && _comm.PollIntervalMs == 0);
+            bool hasCaptures = (_comm != null && _comm.CaptureBuffer.TotalWritten > 0);
+
+            if (btnScanPacks != null)
+            {
+                bool targetEn = isMaster && isOpen && (protIdx != 5);
+                if (btnScanPacks.Enabled != targetEn) btnScanPacks.Enabled = targetEn;
+            }
+            if (btnSinglePoll != null)
+            {
+                bool targetEn = isMaster && isOpen;
+                if (btnSinglePoll.Enabled != targetEn) btnSinglePoll.Enabled = targetEn;
+            }
+            if (btnPollPause != null)
+            {
+                bool targetEn = isMaster && isOpen && !isManualStep;
+                if (btnPollPause.Enabled != targetEn) btnPollPause.Enabled = targetEn;
+            }
+            if (btnExportReport != null)
+            {
+                if (btnExportReport.Enabled != hasCaptures) btnExportReport.Enabled = hasCaptures;
             }
         }
 
@@ -2346,11 +3165,26 @@ namespace BMS_Protocol_Simulator
         {
             if (_comm != null && _comm.IsRunning) return;
 
+            List<string> prevPorts = new List<string>();
+            for (int i = 0; i < cboPort.Items.Count; i++)
+            {
+                string itemStr = cboPort.Items[i] != null ? cboPort.Items[i].ToString() : "";
+                if (!string.IsNullOrEmpty(itemStr) &&
+                    !string.Equals(itemStr, "None", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(itemStr, "无可用串口", StringComparison.OrdinalIgnoreCase))
+                {
+                    prevPorts.Add(itemStr);
+                }
+            }
+
             string prevSelected = (preserveSelection && cboPort.SelectedItem != null)
                 ? cboPort.SelectedItem.ToString()
                 : null;
-            if (string.Equals(prevSelected, "None", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(prevSelected, "None", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prevSelected, "无可用串口", StringComparison.OrdinalIgnoreCase))
+            {
                 prevSelected = null;
+            }
 
             cboPort.Items.Clear();
             string[] ports = SerialPort.GetPortNames();
@@ -2366,23 +3200,56 @@ namespace BMS_Protocol_Simulator
                 });
                 cboPort.Items.AddRange(ports);
 
-                int matchIdx = 0;
-                if (!string.IsNullOrEmpty(prevSelected))
+                List<string> addedPorts = new List<string>();
+                if (_portsInitialized)
+                {
+                    for (int i = 0; i < ports.Length; i++)
+                    {
+                        bool found = false;
+                        for (int j = 0; j < prevPorts.Count; j++)
+                        {
+                            if (string.Equals(ports[i], prevPorts[j], StringComparison.OrdinalIgnoreCase))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) addedPorts.Add(ports[i]);
+                    }
+                }
+
+                if (_portsInitialized && addedPorts.Count == 1)
                 {
                     for (int i = 0; i < cboPort.Items.Count; i++)
                     {
-                        if (string.Equals(cboPort.Items[i].ToString(), prevSelected, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(cboPort.Items[i].ToString(), addedPorts[0], StringComparison.OrdinalIgnoreCase))
                         {
-                            matchIdx = i;
+                            cboPort.SelectedIndex = i;
                             break;
                         }
                     }
+                    SetStatusMessage(string.Format("检测到新串口 {0}，已自动选中", addedPorts[0]), true);
                 }
-                cboPort.SelectedIndex = matchIdx;
+                else
+                {
+                    int matchIdx = 0;
+                    if (!string.IsNullOrEmpty(prevSelected))
+                    {
+                        for (int i = 0; i < cboPort.Items.Count; i++)
+                        {
+                            if (string.Equals(cboPort.Items[i].ToString(), prevSelected, StringComparison.OrdinalIgnoreCase))
+                            {
+                                matchIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    cboPort.SelectedIndex = matchIdx;
+                }
             }
             else
             {
-                cboPort.Items.Add("None");
+                cboPort.Items.Add("无可用串口");
                 cboPort.SelectedIndex = 0;
             }
         }
@@ -2419,11 +3286,11 @@ namespace BMS_Protocol_Simulator
                     if (allNums[i] != null)
                     {
                         TextBox tb = GetInnerTextBox(allNums[i]);
-                        if (tb != null)
+                        if (tb != null && tb.SelectionLength == 0 && tb.Text != "")
                         {
                             tb.Text = "";
                         }
-                        _isDirty[allNums[i]] = false;
+                        SetNumericDirtyState(allNums[i], false);
                     }
                 }
 
@@ -2492,7 +3359,7 @@ namespace BMS_Protocol_Simulator
             }, Color.FromArgb(185, 28, 28));
         }
 
-        // 根据当前选定的协议直接置灰当前协议不支持的模拟量与标志位控件 (仅在从机模拟模式下禁用，主机模式下保持启用只读回显)
+        // 根据当前选定的协议直接置灰当前协议不支持的模拟量与标志位控件 (主从模式均按协议支持矩阵置灰不支持项；主机模式下支持项保持只读回显)
         private void UpdateProtocolControlStates()
         {
             bool isMaster = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller);
@@ -2504,68 +3371,46 @@ namespace BMS_Protocol_Simulator
                 chkProtSoftStart.Text = (idx == 5) ? "软件锁MOS(Bit12)" : "软起动失败";
             }
 
-            if (isMaster)
+            // UX-01: 协议与 ID / 扫描 / 档位联动
+            if (idx == 5) // JBD 无从机地址寻址
             {
-                NumericUpDown[] allNums = new NumericUpDown[] {
-                    numVoltage, numCurrent, numTemp, numSoc, numSoh,
-                    numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
-                };
-                for (int i = 0; i < allNums.Length; i++)
+                if (chkReplyAllIds != null) chkReplyAllIds.Visible = false;
+                if (lblIdTag != null) lblIdTag.Visible = false;
+                if (numSpecificId != null) numSpecificId.Visible = false;
+                if (isMaster && btnScanPacks != null)
                 {
-                    if (allNums[i] != null)
-                    {
-                        allNums[i].Enabled = true;
-                        allNums[i].ReadOnly = true;
-                        if (allNums[i].Controls.Count > 0) allNums[i].Controls[0].Enabled = false;
-                    }
+                    btnScanPacks.Visible = false;
+                    btnScanPacks.Enabled = false;
                 }
-
-                CheckBox[] allChks = new CheckBox[] {
-                    chkChgEn, chkDisEn, chkForceChg, chkFullChg, chkBalance, chkSleep,
-                    chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
-                    chkWarnOc, chkWarnHt, chkWarnLt, chkWarnVoltDiff, chkWarnLowCap,
-                    chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys, chkProtSoftStart
-                };
-                for (int i = 0; i < allChks.Length; i++)
-                {
-                    if (allChks[i] != null)
-                    {
-                        allChks[i].Enabled = true;
-                        allChks[i].AutoCheck = false;
-                    }
-                }
-                return;
             }
-
-            // 从机模拟模式：先恢复可编辑与自动勾选，再按协议寄存器支持矩阵精确控制 Enabled
-            NumericUpDown[] slaveNums = new NumericUpDown[] {
-                numVoltage, numCurrent, numTemp, numSoc, numSoh,
-                numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
-            };
-            for (int i = 0; i < slaveNums.Length; i++)
+            else
             {
-                if (slaveNums[i] != null)
+                if (lblIdTag != null) lblIdTag.Visible = true;
+                if (numSpecificId != null) numSpecificId.Visible = true;
+                if (isMaster)
                 {
-                    slaveNums[i].ReadOnly = false;
-                    if (slaveNums[i].Controls.Count > 0) slaveNums[i].Controls[0].Enabled = true;
+                    if (chkReplyAllIds != null) chkReplyAllIds.Visible = false;
+                    if (numSpecificId != null) numSpecificId.Enabled = true;
+                    if (btnScanPacks != null) btnScanPacks.Visible = true;
+                }
+                else
+                {
+                    if (chkReplyAllIds != null) chkReplyAllIds.Visible = true;
+                    if (numSpecificId != null) numSpecificId.Enabled = (chkReplyAllIds == null || !chkReplyAllIds.Checked);
+                    if (btnScanPacks != null) btnScanPacks.Visible = false;
                 }
             }
 
-            CheckBox[] slaveChks = new CheckBox[] {
-                chkChgEn, chkDisEn, chkForceChg, chkFullChg, chkBalance, chkSleep,
-                chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
-                chkWarnOc, chkWarnHt, chkWarnLt, chkWarnVoltDiff, chkWarnLowCap,
-                chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys, chkProtSoftStart
-            };
-            for (int i = 0; i < slaveChks.Length; i++)
+            if (cboPollProfile != null)
             {
-                if (slaveChks[i] != null)
-                {
-                    slaveChks[i].AutoCheck = true;
-                    slaveChks[i].Enabled = true;
-                }
+                cboPollProfile.Enabled = isMaster && (idx != 4); // 圣阳无标准/全量档位差异
+            }
+            if (lblPollProfile != null)
+            {
+                lblPollProfile.Enabled = isMaster && (idx != 4);
             }
 
+            // 先按协议支持矩阵设置所有模拟量与标志位的 Enabled（主从一致，不支持项置灰禁用）
             if (numVoltage != null) numVoltage.Enabled = true;
             if (numCurrent != null) numCurrent.Enabled = true;
             if (numSoc != null) numSoc.Enabled = true;
@@ -2580,6 +3425,17 @@ namespace BMS_Protocol_Simulator
             if (numRemCap != null) numRemCap.Enabled = (idx != 2);
             if (numSoh != null) numSoh.Enabled = (idx == 0 || idx == 1 || idx == 3 || idx == 4);
 
+            CheckBox[] baselineChks = new CheckBox[] {
+                chkChgEn, chkDisEn,
+                chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
+                chkWarnOc, chkWarnHt, chkWarnLt,
+                chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys
+            };
+            for (int i = 0; i < baselineChks.Length; i++)
+            {
+                if (baselineChks[i] != null) baselineChks[i].Enabled = true;
+            }
+
             if (chkForceChg != null) chkForceChg.Enabled = (idx == 0 || idx == 1 || idx == 2 || idx == 3);
             if (chkFullChg != null) chkFullChg.Enabled = (idx == 2 || idx == 3);
             if (chkBalance != null) chkBalance.Enabled = (idx == 0 || idx == 1 || idx == 5);
@@ -2587,6 +3443,60 @@ namespace BMS_Protocol_Simulator
             if (chkWarnVoltDiff != null) chkWarnVoltDiff.Enabled = (idx == 0 || idx == 1 || idx == 3 || idx == 5);
             if (chkWarnLowCap != null) chkWarnLowCap.Enabled = (idx == 1 || idx == 4 || idx == 5);
             if (chkProtSoftStart != null) chkProtSoftStart.Enabled = (idx == 0 || idx == 1 || idx == 5);
+
+            NumericUpDown[] allNums = new NumericUpDown[] {
+                numVoltage, numCurrent, numTemp, numSoc, numSoh,
+                numRemCap, numFullCap, numMaxChgI, numMaxDisI, numCvVolt, numCutoffVolt, numCycleCount
+            };
+            CheckBox[] allChks = new CheckBox[] {
+                chkChgEn, chkDisEn, chkForceChg, chkFullChg, chkBalance, chkSleep,
+                chkWarnSingleOv, chkWarnSingleUv, chkWarnGlobalOv, chkWarnGlobalUv,
+                chkWarnOc, chkWarnHt, chkWarnLt, chkWarnVoltDiff, chkWarnLowCap,
+                chkProtOv, chkProtUv, chkProtOc, chkProtSc, chkProtHt, chkProtLt, chkProtSys, chkProtSoftStart
+            };
+
+            if (isMaster)
+            {
+                // UX-03: 仅对协议支持且启用的控件设为只读回显，不支持字段维持 Enabled=false 置灰不可聚焦
+                for (int i = 0; i < allNums.Length; i++)
+                {
+                    if (allNums[i] != null)
+                    {
+                        if (allNums[i].Enabled)
+                        {
+                            allNums[i].ReadOnly = true;
+                        }
+                        if (allNums[i].Controls.Count > 0) allNums[i].Controls[0].Enabled = false;
+                    }
+                }
+                for (int i = 0; i < allChks.Length; i++)
+                {
+                    if (allChks[i] != null && allChks[i].Enabled)
+                    {
+                        allChks[i].AutoCheck = false;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < allNums.Length; i++)
+                {
+                    if (allNums[i] != null)
+                    {
+                        allNums[i].ReadOnly = false;
+                        if (allNums[i].Controls.Count > 0) allNums[i].Controls[0].Enabled = allNums[i].Enabled;
+                    }
+                }
+                for (int i = 0; i < allChks.Length; i++)
+                {
+                    if (allChks[i] != null)
+                    {
+                        allChks[i].AutoCheck = true;
+                    }
+                }
+            }
+
+            UpdateActionButtonsState();
         }
 
         private void UpdateWorkModeUI()
@@ -2640,10 +3550,14 @@ namespace BMS_Protocol_Simulator
                 if (lblCellCount != null) lblCellCount.Visible = false;
                 if (cboCellCount != null) cboCellCount.Visible = false;
                 if (chkAutoAdapt != null) chkAutoAdapt.Visible = false;
-                if (flpQuickPresets != null) flpQuickPresets.Enabled = false;
+                if (flpQuickPresets != null)
+                {
+                    flpQuickPresets.Visible = false;
+                    flpQuickPresets.Enabled = false;
+                }
                 if (lblHint != null)
                 {
-                    lblHint.Text = "实时监控模式：接收外部电池遥测数据 (只读回显)";
+                    lblHint.Text = "主机轮询模式：只读回显从机遥测（不可手动编辑）";
                     lblHint.ForeColor = Color.DimGray;
                 }
 
@@ -2658,13 +3572,14 @@ namespace BMS_Protocol_Simulator
                     _masterUiTimer.Start();
                 }
 
+                ApplyPollPauseUiState();
                 if (_comm != null && _comm.IsOpen)
                 {
-                    lblStatusText.Text = string.Format("主机轮询模式：正在采集目标从机 ID:{0} 遥测数据", _comm.TargetSlaveId);
+                    SetStatusMessage(string.Format("主机轮询模式：正在采集目标从机 ID:{0} 遥测数据", _comm.TargetSlaveId), false);
                 }
                 else
                 {
-                    lblStatusText.Text = "已进入 [主机轮询模式] (主动向从机电池下发轮询指令)";
+                    SetStatusMessage("未连接：请选择串口并点击【打开串口】，然后点击【扫描从机】或开始轮询 (F5 连接)", false);
                 }
             }
             else
@@ -2704,7 +3619,11 @@ namespace BMS_Protocol_Simulator
                 if (lblCellCount != null) lblCellCount.Visible = true;
                 if (cboCellCount != null) cboCellCount.Visible = true;
                 if (chkAutoAdapt != null) chkAutoAdapt.Visible = true;
-                if (flpQuickPresets != null) flpQuickPresets.Enabled = true;
+                if (flpQuickPresets != null)
+                {
+                    flpQuickPresets.Visible = true;
+                    flpQuickPresets.Enabled = true;
+                }
                 if (lblHint != null)
                 {
                     lblHint.Text = "按 Enter 或失焦自动生效";
@@ -2736,18 +3655,20 @@ namespace BMS_Protocol_Simulator
                     SyncModelToUI();
                 }
 
+                ApplyPollPauseUiState();
                 if (_comm != null && _comm.IsOpen)
                 {
-                    lblStatusText.Text = "从机模拟模式：正在监听总线，等待外部逆变器查询...";
+                    SetStatusMessage("从机模拟模式：正在监听总线，等待外部逆变器查询...", false);
                 }
                 else
                 {
-                    lblStatusText.Text = "已进入 [从机模拟模式] (作为BMS电池包响应逆变器)";
+                    SetStatusMessage("未连接：请选择串口与协议后点击【打开串口】，等待逆变器查询 (F5 连接)", false);
                 }
             }
 
             UpdateProtocolControlStates();
             UpdateProtocolBadge();
+            UpdateActionButtonsState();
         }
 
         private void Comm_OnMasterTelemetryUpdated(object sender, BmsDataModel model)
@@ -2769,7 +3690,9 @@ namespace BMS_Protocol_Simulator
                 if (latestSeq > _lastCaptureSeqId) _lastCaptureSeqId = latestSeq;
                 if (newRecs != null && newRecs.Length > 0)
                 {
+                    _hasUnexportedCaptures = true;
                     AppendFilteredCaptureRecords(newRecs);
+                    UpdateActionButtonsState();
                 }
 
                 MasterTelemetrySnapshot snap = _comm.GetMasterSnapshot();
@@ -2790,7 +3713,7 @@ namespace BMS_Protocol_Simulator
                     {
                         _hasMasterTelemetryReceived = true;
                         ProjectMasterSnapshotToLeftControls(snap);
-                        if (snap.SuccessfulFrames > 0)
+                        if (snap.SuccessfulFrames > 0 && DateTime.UtcNow >= _statusHoldUntilUtc)
                         {
                             lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (成功帧: {1} | {2:HH:mm:ss})",
                                 _comm.TargetSlaveId, snap.SuccessfulFrames, DateTime.Now);
@@ -2843,13 +3766,17 @@ namespace BMS_Protocol_Simulator
                 {
                     AddCaptureRow(matched[i]);
                 }
-                while (dgvCapture.Rows.Count > 2000)
+                bool autoScroll = (chkCaptureAutoScroll == null || chkCaptureAutoScroll.Checked);
+                if (autoScroll)
                 {
-                    dgvCapture.Rows.RemoveAt(0);
-                }
-                if (chkCaptureAutoScroll != null && chkCaptureAutoScroll.Checked && dgvCapture.Rows.Count > 0)
-                {
-                    dgvCapture.FirstDisplayedScrollingRowIndex = dgvCapture.Rows.Count - 1;
+                    while (dgvCapture.Rows.Count > 2000)
+                    {
+                        dgvCapture.Rows.RemoveAt(0);
+                    }
+                    if (dgvCapture.Rows.Count > 0)
+                    {
+                        dgvCapture.FirstDisplayedScrollingRowIndex = dgvCapture.Rows.Count - 1;
+                    }
                 }
             }
             finally
@@ -2970,8 +3897,11 @@ namespace BMS_Protocol_Simulator
             if (!val.HasValue || double.IsNaN(val.Value) || double.IsInfinity(val.Value))
             {
                 TextBox tb = GetInnerTextBox(num);
-                if (tb != null) tb.Text = "";
-                _isDirty[num] = false;
+                if (tb != null && tb.SelectionLength == 0 && !string.Equals(tb.Text, "", StringComparison.Ordinal))
+                {
+                    tb.Text = "";
+                }
+                SetNumericDirtyState(num, false);
                 return;
             }
             double clamped = Math.Max((double)num.Minimum, Math.Min((double)num.Maximum, val.Value));
@@ -3031,23 +3961,54 @@ namespace BMS_Protocol_Simulator
             }
         }
 
+        private string GetSafeProtocolFileToken()
+        {
+            string raw = (cboProtocol != null && cboProtocol.SelectedItem != null)
+                ? cboProtocol.SelectedItem.ToString()
+                : ((_comm != null && _comm.ProtocolHandler != null) ? _comm.ProtocolHandler.ProtocolName : "BMS");
+            if (string.IsNullOrEmpty(raw)) return "BMS";
+            char[] invalid = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (ch == ' ' || ch == '(' || ch == ')' || ch == '/' || ch == '\\') continue;
+                bool isBad = false;
+                for (int j = 0; j < invalid.Length; j++)
+                {
+                    if (ch == invalid[j]) { isBad = true; break; }
+                }
+                if (!isBad) sb.Append(ch);
+            }
+            string token = sb.ToString();
+            return string.IsNullOrEmpty(token) ? "BMS" : token;
+        }
+
         private void ExportMasterReport()
         {
             using (SaveFileDialog sfd = new SaveFileDialog())
             {
+                byte targetId = _comm != null ? _comm.TargetSlaveId : (byte)numSpecificId.Value;
                 sfd.Filter = "Markdown (*.md)|*.md|CSV (*.csv)|*.csv|JSON (*.json)|*.json";
-                sfd.FileName = string.Format("BMS_MasterReport_{0:yyyyMMdd_HHmmss}.md", DateTime.Now);
+                sfd.FileName = string.Format("BMS_{0}_ID{1}_{2:yyyyMMdd_HHmmss}.md", GetSafeProtocolFileToken(), targetId, DateTime.Now);
+                if (!string.IsNullOrEmpty(_lastExportDir) && Directory.Exists(_lastExportDir))
+                {
+                    sfd.InitialDirectory = _lastExportDir;
+                }
                 if (sfd.ShowDialog(this) != DialogResult.OK) return;
 
                 try
                 {
+                    string chosenDir = Path.GetDirectoryName(sfd.FileName);
+                    if (!string.IsNullOrEmpty(chosenDir)) _lastExportDir = chosenDir;
+
                     int baud = 9600;
                     if (cboBaud != null && cboBaud.SelectedItem != null)
                     {
                         int parsedBaud;
                         if (int.TryParse(cboBaud.SelectedItem.ToString(), out parsedBaud)) baud = parsedBaud;
                     }
-                    string lineCfg = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8N1";
+                    string lineCfg = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8-N-1";
                     string portName = (_comm != null && !string.IsNullOrEmpty(_comm.CurrentPortName))
                         ? _comm.CurrentPortName
                         : ((cboPort != null && cboPort.SelectedItem != null) ? cboPort.SelectedItem.ToString() : "--");
@@ -3062,7 +4023,7 @@ namespace BMS_Protocol_Simulator
                         BaudRate = baud,
                         LineConfig = lineCfg,
                         ProtocolName = protoName,
-                        TargetId = _comm != null ? _comm.TargetSlaveId : (byte)numSpecificId.Value,
+                        TargetId = targetId,
                         Profile = _comm != null ? _comm.MasterPollProfile : PollProfile.Standard,
                         Snapshot = _comm != null ? _comm.GetMasterSnapshot() : new MasterTelemetrySnapshot(),
                         Latency = _comm != null ? _comm.GetMasterLatencyStats() : new LatencyStatsSnapshot(),
@@ -3087,8 +4048,9 @@ namespace BMS_Protocol_Simulator
                     }
 
                     CaptureReportExporter.SaveToFile(sfd.FileName, content);
-                    lblStatusText.Text = "✓ 主机诊断报告已导出: " + sfd.FileName;
-                    MessageBox.Show("报告已成功导出！\n" + sfd.FileName, "导出成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    _hasUnexportedCaptures = false;
+                    SetStatusMessage("✓ 主机诊断报告已导出: " + sfd.FileName, true);
+                    FlashControlColor(btnExportReport, Color.FromArgb(209, 250, 229), 1200);
                 }
                 catch (Exception ex)
                 {
@@ -3102,35 +4064,26 @@ namespace BMS_Protocol_Simulator
             SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
-                btnScanPacks.Enabled = true;
+                UpdateActionButtonsState();
                 if (_comm != null && _comm.WasScanAbortedByDisconnect)
                 {
                     return;
                 }
                 if (_comm != null && _comm.WasScanCancelled)
                 {
-                    lblStatusText.Text = "扫描已由用户手动取消";
+                    SetStatusMessage("扫描已由用户手动取消", true);
                     return;
                 }
 
                 if (foundPacks != null && foundPacks.Count > 0)
                 {
-                    if (_comm.TargetSlaveId != foundPacks[0])
-                    {
-                        _hasMasterTelemetryReceived = false;
-                        ClearMasterTelemetryDisplay();
-                    }
-                    _isUpdatingUi = true;
-                    numSpecificId.Value = foundPacks[0];
-                    _isUpdatingUi = false;
-                    _comm.TargetSlaveId = foundPacks[0];
-                    MessageBox.Show(string.Format("总线扫描完成！\n\n共探测到 {0} 个在线电池包:\nID: {1}\n\n已自动将当前目标从机 ID 切换为: {2}",
-                        foundPacks.Count, string.Join(", ", foundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray()), foundPacks[0]),
-                        "在线从机探测成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    SetStatusMessage(string.Format("✓ 扫描完成，探测到 {0} 个在线从机: ID {1}（请在扫描弹窗中选择目标 ID 切换）",
+                        foundPacks.Count,
+                        string.Join(", ", foundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray())), true);
                 }
                 else
                 {
-                    MessageBox.Show("总线扫描完成，未探测到任何在线响应的电池包。\n请检查通信接线 (A/B) 与电池包供电状态！", "未发现从机", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    SetStatusMessage("⚠️ 总线扫描完成，未探测到在线从机，请检查接线或波特率", true);
                 }
             });
         }
@@ -3245,6 +4198,31 @@ namespace BMS_Protocol_Simulator
             {
                 _persistedProtocolIndex = idx;
                 ApplyProtocolHandlerByIndex(idx);
+
+                // UX-01: 切入 PYLONTECH 时若 ID < 2 自动设为 2 并同步
+                if (idx == 3 && numSpecificId != null && numSpecificId.Value < 2)
+                {
+                    _isUpdatingUi = true;
+                    try
+                    {
+                        numSpecificId.Value = 2;
+                    }
+                    finally
+                    {
+                        _isUpdatingUi = false;
+                    }
+                    if (_comm != null)
+                    {
+                        _comm.TargetSlaveId = 2;
+                        _comm.SpecificId = 2;
+                    }
+                }
+
+                if (cboCaptureProtoFilter != null && cboCaptureProtoFilter.SelectedIndex != 0)
+                {
+                    cboCaptureProtoFilter.SelectedIndex = 0;
+                }
+
                 if (_comm.CurrentWorkMode == WorkMode.MasterPoller)
                 {
                     _hasMasterTelemetryReceived = false;
@@ -3262,7 +4240,7 @@ namespace BMS_Protocol_Simulator
                 {
                     if (idx == 5)
                     {
-                        lblStatusText.Text = "JBD 模式：0x03/0x04/0x05 不传输 CV/截止电压/限流（已置灰），软件锁MOS 对应 Bit12";
+                        SetStatusMessage("JBD 模式：0x03/0x04/0x05 不传输 CV/截止电压/限流（已置灰），软件锁MOS 对应 Bit12", false);
                     }
                     else if (idx == 4)
                     {
@@ -3276,7 +4254,7 @@ namespace BMS_Protocol_Simulator
                         }
                         if (outOfRange)
                         {
-                            lblStatusText.Text = "警告: 当前模型参数超出圣阳协议范围 (电流±327.67A / 容量≤655.35Ah / 电压≤655.35V)，将按边界限幅编码";
+                            SetStatusMessage("告警: 当前模型参数超出圣阳协议范围 (电流±327.67A / 容量≤655.35Ah / 电压≤655.35V)，将按边界限幅编码", false);
                         }
                     }
                 }
@@ -3287,15 +4265,16 @@ namespace BMS_Protocol_Simulator
         private void SetConnectionUiState(bool connected, string statusMsg)
         {
             btnConnect.Text = connected ? "关闭串口" : "打开串口";
-            lblPortStatus.Text = connected ? "● 运行中" : "未连接";
-            lblPortStatus.ForeColor = connected ? Color.Green : Color.Gray;
             cboPort.Enabled = !connected;
             cboBaud.Enabled = !connected;
             if (cboLineFormat != null) cboLineFormat.Enabled = !connected;
             if (btnRefresh != null) btnRefresh.Enabled = !connected;
+            if (cboWorkMode != null) cboWorkMode.Enabled = !connected;
+            ApplyPollPauseUiState();
+            UpdateActionButtonsState();
             if (!string.IsNullOrEmpty(statusMsg))
             {
-                lblStatusText.Text = statusMsg;
+                SetStatusMessage(statusMsg, true);
             }
         }
 
@@ -3304,20 +4283,27 @@ namespace BMS_Protocol_Simulator
             if (_comm.IsRunning || btnConnect.Text == "关闭串口")
             {
                 _comm.Close();
+                _comm.IsPollingPaused = false;
                 RefreshPorts(true);
                 SetConnectionUiState(false, _comm.CurrentWorkMode == WorkMode.MasterPoller
-                    ? "串口已关闭，主机轮询已停止"
-                    : "串口已关闭，从机模拟已停止");
+                    ? "串口已关闭，主机轮询已停止（可重新选择串口并按 F5 打开）"
+                    : "串口已关闭，从机模拟已停止（可重新选择串口并按 F5 打开）");
             }
             else
             {
-                if (cboPort.SelectedItem == null || cboPort.SelectedItem.ToString().Contains("无") || cboPort.SelectedItem.ToString().Equals("None", StringComparison.OrdinalIgnoreCase))
+                string selPort = (cboPort.SelectedItem != null) ? cboPort.SelectedItem.ToString() : "";
+                if (string.IsNullOrEmpty(selPort) ||
+                    selPort.Contains("无") ||
+                    string.Equals(selPort, "无可用串口", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(selPort, "None", StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBox.Show("请先插入 USB-485 转换器并选择有效串口！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    SetStatusMessage("⚠️ 请先插入 USB-485 转换器并点击【刷新】选择有效串口", true);
+                    FlashControlColor(cboPort, Color.FromArgb(254, 202, 202), 1200);
+                    FlashControlColor(btnRefresh, Color.FromArgb(254, 243, 199), 1200);
                     return;
                 }
 
-                string portName = cboPort.SelectedItem.ToString();
+                string portName = selPort;
                 int baud = 9600;
                 if (cboBaud.SelectedItem == null || !int.TryParse(cboBaud.SelectedItem.ToString(), out baud))
                 {
@@ -3327,12 +4313,13 @@ namespace BMS_Protocol_Simulator
                 int dataBits = 8;
                 Parity parity = Parity.None;
                 StopBits stopBits = StopBits.One;
-                string lineFmt = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8N1";
-                if (string.Equals(lineFmt, "8E1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Even;
-                else if (string.Equals(lineFmt, "8O1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Odd;
+                string lineFmt = (cboLineFormat != null && cboLineFormat.SelectedItem != null) ? cboLineFormat.SelectedItem.ToString() : "8-N-1";
+                if (string.Equals(lineFmt, "8-E-1", StringComparison.OrdinalIgnoreCase) || string.Equals(lineFmt, "8E1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Even;
+                else if (string.Equals(lineFmt, "8-O-1", StringComparison.OrdinalIgnoreCase) || string.Equals(lineFmt, "8O1", StringComparison.OrdinalIgnoreCase)) parity = Parity.Odd;
 
                 if (_comm.Open(portName, baud, parity, dataBits, stopBits))
                 {
+                    _comm.IsPollingPaused = false;
                     string lineCfg = SerialCommManager.FormatLineConfig(dataBits, parity, stopBits);
                     string runningMsg = _comm.CurrentWorkMode == WorkMode.MasterPoller
                         ? string.Format("✓ 串口已打开 [{0}: {1} {2}]，主机轮询模式运行中，正在采集从机 ID:{3} 遥测数据...", portName, baud, lineCfg, _comm.TargetSlaveId)
@@ -3521,6 +4508,7 @@ namespace BMS_Protocol_Simulator
                 }
 
                 UpdateAlarmProtectionVisualStyles();
+                UpdateProfileButtonsHighlight();
                 if (_comm != null && _comm.MasterEngine != null)
                 {
                     _comm.MasterEngine.ResetTelemetryAndStats();
@@ -3543,21 +4531,158 @@ namespace BMS_Protocol_Simulator
             if (num == null) return;
             decimal rounded = ParameterValidator.RoundToPrecision(val, num.DecimalPlaces);
             decimal clampedVal = Math.Max(num.Minimum, Math.Min(num.Maximum, rounded));
-            num.Value = clampedVal;
             TextBox tb = GetInnerTextBox(num);
-            if (tb != null)
+            if (tb == null || tb.SelectionLength == 0)
             {
-                if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && !_hasMasterTelemetryReceived)
+                if (num.Value != clampedVal)
                 {
-                    tb.Text = "";
+                    num.Value = clampedVal;
                 }
-                else
+                if (tb != null)
                 {
-                    tb.Text = FormatNumericValue(clampedVal, num.DecimalPlaces);
+                    string targetText;
+                    if (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller && !_hasMasterTelemetryReceived)
+                    {
+                        targetText = "";
+                    }
+                    else
+                    {
+                        targetText = FormatNumericValue(clampedVal, num.DecimalPlaces);
+                    }
+                    if (!string.Equals(tb.Text, targetText, StringComparison.Ordinal))
+                    {
+                        tb.Text = targetText;
+                    }
                 }
             }
             _committedValues[num] = clampedVal;
-            _isDirty[num] = false;
+            SetNumericDirtyState(num, false);
+        }
+
+        private bool TryFormatSlaveLogEntry(LogEventArgs e, out string logText, out Color textColor)
+        {
+            logText = null;
+            textColor = e.IsTx ? Color.FromArgb(120, 180, 250) : Color.FromArgb(100, 220, 140);
+            bool isAlarmOrFault = false;
+
+            // 告警/保护报文摘要智能高亮 (仅在真正触发告警或保护跳闸时高亮):
+            if (!string.IsNullOrEmpty(e.Summary))
+            {
+                if (e.Summary.Contains("保护跳闸") || e.Summary.Contains("系统故障") || e.Summary.Contains("保护触发") || e.Summary.Contains("错误码") || e.Summary.Contains("故障注入"))
+                {
+                    textColor = Color.FromArgb(248, 113, 113); // 亮红 (保护跳闸)
+                    isAlarmOrFault = true;
+                }
+                else if (e.Summary.Contains("告警提示") || e.Summary.Contains("告警触发") || e.Summary.Contains("警告提示"))
+                {
+                    textColor = Color.FromArgb(251, 191, 36);  // 亮橙黄 (告警提示)
+                    isAlarmOrFault = true;
+                }
+            }
+
+            if (chkFilterAlarmOnly != null && chkFilterAlarmOnly.Checked && !isAlarmOrFault)
+            {
+                return false;
+            }
+
+            string timeStr = e.Timestamp.ToString("HH:mm:ss");
+            string dirStr = e.IsTx ? "TX" : "RX";
+            StringBuilder sb = new StringBuilder();
+            if (chkShowTime != null && chkShowTime.Checked)
+            {
+                sb.Append(string.Format("[{0}] {1}: ", timeStr, dirStr));
+            }
+            else
+            {
+                sb.Append(string.Format("{0}: ", dirStr));
+            }
+
+            if (chkShowHex != null && chkShowHex.Checked && e.RawBytes != null && e.RawBytes.Length > 0)
+            {
+                sb.Append(BitConverter.ToString(e.RawBytes).Replace("-", " "));
+            }
+
+            if (!string.IsNullOrEmpty(e.Summary))
+            {
+                sb.Append("  " + e.Summary);
+            }
+
+            if (e.LatencyMs > 0)
+            {
+                sb.Append(string.Format(" (时延: {0}ms)", e.LatencyMs));
+            }
+            sb.AppendLine();
+
+            string candidate = sb.ToString();
+            if (txtLogFilter != null && !string.IsNullOrEmpty(txtLogFilter.Text))
+            {
+                string kw = txtLogFilter.Text.Trim();
+                if (kw.Length > 0 && candidate.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return false;
+                }
+            }
+
+            logText = candidate;
+            return true;
+        }
+
+        private void RebuildSlaveLogFromCache()
+        {
+            if (this.IsDisposed || rtbLog == null || rtbLog.IsDisposed || !rtbLog.IsHandleCreated) return;
+            SendMessage(rtbLog.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                rtbLog.Clear();
+                StringBuilder batchSb = new StringBuilder();
+                Color batchColor = Color.Empty;
+                bool hasBatch = false;
+
+                for (int i = 0; i < _slaveLogCache.Count; i++)
+                {
+                    string line;
+                    Color lineColor;
+                    if (!TryFormatSlaveLogEntry(_slaveLogCache[i], out line, out lineColor)) continue;
+
+                    if (hasBatch && lineColor == batchColor)
+                    {
+                        batchSb.Append(line);
+                    }
+                    else
+                    {
+                        if (hasBatch)
+                        {
+                            rtbLog.SelectionStart = rtbLog.TextLength;
+                            rtbLog.SelectionLength = 0;
+                            rtbLog.SelectionColor = batchColor;
+                            rtbLog.AppendText(batchSb.ToString());
+                            batchSb.Length = 0;
+                        }
+                        batchColor = lineColor;
+                        batchSb.Append(line);
+                        hasBatch = true;
+                    }
+                }
+
+                if (hasBatch && batchSb.Length > 0)
+                {
+                    rtbLog.SelectionStart = rtbLog.TextLength;
+                    rtbLog.SelectionLength = 0;
+                    rtbLog.SelectionColor = batchColor;
+                    rtbLog.AppendText(batchSb.ToString());
+                }
+
+                if (chkAutoScroll != null && chkAutoScroll.Checked && rtbLog.TextLength > 0)
+                {
+                    rtbLog.SelectionStart = rtbLog.TextLength;
+                    rtbLog.ScrollToCaret();
+                }
+            }
+            finally
+            {
+                SendMessage(rtbLog.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                rtbLog.Invalidate();
+            }
         }
 
         private void Comm_OnLogEvent(object sender, LogEventArgs e)
@@ -3567,74 +4692,23 @@ namespace BMS_Protocol_Simulator
             {
                 if (this.IsDisposed || rtbLog.IsDisposed || !rtbLog.IsHandleCreated) return;
 
+                _slaveLogCache.Add(e);
+                if (_slaveLogCache.Count > 5000)
+                {
+                    _slaveLogCache.RemoveAt(0);
+                }
+
                 UpdateStatsLabels();
                 if (e.LatencyMs > 0)
                 {
                     lblLatency.Text = string.Format("时延: {0} ms", e.LatencyMs);
                 }
 
-                string timeStr = e.Timestamp.ToString("HH:mm:ss");
-                string dirStr = e.IsTx ? "TX" : "RX";
-
-                // 默认颜色: TX天蓝, RX浅绿
-                Color textColor = e.IsTx ? Color.FromArgb(120, 180, 250) : Color.FromArgb(100, 220, 140);
-                bool isAlarmOrFault = false;
-
-                // 告警/保护报文摘要智能高亮 (仅在真正触发告警或保护跳闸时高亮):
-                if (!string.IsNullOrEmpty(e.Summary))
-                {
-                    if (e.Summary.Contains("保护跳闸") || e.Summary.Contains("系统故障") || e.Summary.Contains("保护触发") || e.Summary.Contains("错误码") || e.Summary.Contains("故障注入"))
-                    {
-                        textColor = Color.FromArgb(248, 113, 113); // 亮红 (保护跳闸)
-                        isAlarmOrFault = true;
-                    }
-                    else if (e.Summary.Contains("告警提示") || e.Summary.Contains("告警触发") || e.Summary.Contains("警告提示"))
-                    {
-                        textColor = Color.FromArgb(251, 191, 36);  // 亮橙黄 (告警提示)
-                        isAlarmOrFault = true;
-                    }
-                }
-
-                if (chkFilterAlarmOnly != null && chkFilterAlarmOnly.Checked && !isAlarmOrFault)
+                string logText;
+                Color textColor;
+                if (!TryFormatSlaveLogEntry(e, out logText, out textColor))
                 {
                     return;
-                }
-
-                StringBuilder sb = new StringBuilder();
-                if (chkShowTime.Checked)
-                {
-                    sb.Append(string.Format("[{0}] {1}: ", timeStr, dirStr));
-                }
-                else
-                {
-                    sb.Append(string.Format("{0}: ", dirStr));
-                }
-
-                if (chkShowHex.Checked && e.RawBytes != null && e.RawBytes.Length > 0)
-                {
-                    sb.Append(BitConverter.ToString(e.RawBytes).Replace("-", " "));
-                }
-
-                if (!string.IsNullOrEmpty(e.Summary))
-                {
-                    sb.Append("  " + e.Summary);
-                }
-
-                if (e.LatencyMs > 0)
-                {
-                    sb.Append(string.Format(" (时延: {0}ms)", e.LatencyMs));
-                }
-                sb.AppendLine();
-
-                string logText = sb.ToString();
-
-                if (txtLogFilter != null && !string.IsNullOrEmpty(txtLogFilter.Text))
-                {
-                    string kw = txtLogFilter.Text.Trim();
-                    if (kw.Length > 0 && logText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        return;
-                    }
                 }
 
                 bool autoScroll = chkAutoScroll.Checked;
@@ -3740,13 +4814,20 @@ namespace BMS_Protocol_Simulator
             using (SaveFileDialog sfd = new SaveFileDialog())
             {
                 sfd.Filter = "文本文件 (*.txt)|*.txt|日志文件 (*.log)|*.log";
-                sfd.FileName = string.Format("BMS_Log_{0:yyyyMMdd_HHmmss}.txt", DateTime.Now);
+                sfd.FileName = string.Format("BMS_Log_{0}_{1:yyyyMMdd_HHmmss}.txt", GetSafeProtocolFileToken(), DateTime.Now);
+                if (!string.IsNullOrEmpty(_lastExportDir) && Directory.Exists(_lastExportDir))
+                {
+                    sfd.InitialDirectory = _lastExportDir;
+                }
                 if (sfd.ShowDialog() == DialogResult.OK)
                 {
                     try
                     {
+                        string chosenDir = Path.GetDirectoryName(sfd.FileName);
+                        if (!string.IsNullOrEmpty(chosenDir)) _lastExportDir = chosenDir;
                         File.WriteAllText(sfd.FileName, rtbLog.Text, new UTF8Encoding(true));
-                        MessageBox.Show("日志已成功保存！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        SetStatusMessage("✓ 监控日志已导出: " + sfd.FileName, true);
+                        FlashControlColor(btnExportLog, Color.FromArgb(209, 250, 229), 1200);
                     }
                     catch (Exception ex)
                     {
@@ -3798,6 +4879,26 @@ namespace BMS_Protocol_Simulator
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (e.CloseReason != CloseReason.WindowsShutDown &&
+                e.CloseReason != CloseReason.TaskManagerClosing &&
+                _comm != null &&
+                _comm.CurrentWorkMode == WorkMode.MasterPoller &&
+                _hasUnexportedCaptures &&
+                _comm.CaptureBuffer.Count > 0)
+            {
+                DialogResult dr = MessageBox.Show(
+                    "当前主机模式下有未导出的抓包数据，确定直接退出吗？\n（建议先导出诊断报告以保留现场记录）",
+                    "退出确认",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2);
+                if (dr != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+
             if (_deviceChangeTimer != null)
             {
                 try
@@ -3818,6 +4919,39 @@ namespace BMS_Protocol_Simulator
                 }
                 catch { }
                 _masterUiTimer = null;
+            }
+
+            if (_logFilterDebounceTimer != null)
+            {
+                try
+                {
+                    _logFilterDebounceTimer.Stop();
+                    _logFilterDebounceTimer.Dispose();
+                }
+                catch { }
+                _logFilterDebounceTimer = null;
+            }
+
+            if (_clearLogConfirmTimer != null)
+            {
+                try
+                {
+                    _clearLogConfirmTimer.Stop();
+                    _clearLogConfirmTimer.Dispose();
+                }
+                catch { }
+                _clearLogConfirmTimer = null;
+            }
+
+            if (_clearCaptureConfirmTimer != null)
+            {
+                try
+                {
+                    _clearCaptureConfirmTimer.Stop();
+                    _clearCaptureConfirmTimer.Dispose();
+                }
+                catch { }
+                _clearCaptureConfirmTimer = null;
             }
 
             if (_flashTimers != null)
@@ -3859,6 +4993,12 @@ namespace BMS_Protocol_Simulator
             if (disposing)
             {
                 if (_masterUiTimer != null) { _masterUiTimer.Stop(); _masterUiTimer.Dispose(); _masterUiTimer = null; }
+                if (_logFilterDebounceTimer != null) { _logFilterDebounceTimer.Stop(); _logFilterDebounceTimer.Dispose(); _logFilterDebounceTimer = null; }
+                if (_clearLogConfirmTimer != null) { _clearLogConfirmTimer.Stop(); _clearLogConfirmTimer.Dispose(); _clearLogConfirmTimer = null; }
+                if (_clearCaptureConfirmTimer != null) { _clearCaptureConfirmTimer.Stop(); _clearCaptureConfirmTimer.Dispose(); _clearCaptureConfirmTimer = null; }
+                if (_toolTip != null) { _toolTip.Dispose(); _toolTip = null; }
+                if (_logContextMenu != null) { _logContextMenu.Dispose(); _logContextMenu = null; }
+                if (_captureContextMenu != null) { _captureContextMenu.Dispose(); _captureContextMenu = null; }
                 if (_masterDashboard != null) { _masterDashboard.Dispose(); _masterDashboard = null; }
                 if (_captureGridFont != null) { _captureGridFont.Dispose(); _captureGridFont = null; }
                 if (_flagFontRegular != null) { _flagFontRegular.Dispose(); _flagFontRegular = null; }
