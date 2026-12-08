@@ -281,7 +281,7 @@ namespace BMS_Protocol_Simulator
         public static IMasterProtocolCodec CreateDefaultCodec(IBmsProtocolHandler handler)
         {
             if (handler == null) throw new ArgumentNullException("handler");
-            IMasterProtocolCodec codec = MasterModbusCodecs.TryCreate(handler);
+            IMasterProtocolCodec codec = MasterModbusCodecs.TryCreate(handler) ?? MasterPylonJbdCodecs.TryCreate(handler);
             return codec != null ? codec : new LegacyHandlerMasterCodec(handler);
         }
         public MasterTelemetrySnapshot GetSnapshotCopy() { lock (_snapshotLock) { return _masterSnapshot.Clone(); } }
@@ -549,7 +549,7 @@ namespace BMS_Protocol_Simulator
                 for (int i = 0; i <= rxLen - 7; i++)
                 {
                     int coreLen;
-                    if (rxBuf[i] == 0xDD && JbdChecksum.VerifyResponse(rxBuf, i, rxLen - i, out coreLen)) { matchOffset = i; matchLen = coreLen; break; }
+                    if (rxBuf[i] == 0xDD && JbdChecksum.VerifyResponse(rxBuf, i, rxLen - i, out coreLen)) { int jLen = MasterPylonJbdCodecs.ResolveJbdResponseLength(rxBuf, i, rxLen - i, coreLen, txContext); if (jLen > 0) { matchOffset = i; matchLen = jLen; break; } }
                 }
             }
             else

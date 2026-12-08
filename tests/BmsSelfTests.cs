@@ -59,6 +59,10 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite4_VoltronicMasterCodec_ContextDispatch_Short0070_C000_F0_AndFull", Suite4_VoltronicMasterCodec_ContextDispatch_Short0070_C000_F0_AndFull);
             RunTest("Suite4_ShengyangMasterCodec_FFFFSentinel_0x11Dynamic_AndBit1_8_9_12", Suite4_ShengyangMasterCodec_FFFFSentinel_0x11Dynamic_AndBit1_8_9_12);
             RunTest("Suite4_ModbusFourCodecs_DefaultRouting_And_ZeroFakeDefaults", Suite4_ModbusFourCodecs_DefaultRouting_And_ZeroFakeDefaults);
+            RunTest("Suite4_PylontechMasterCodec_TxFormat_FullProfile_And_H1ToH4", Suite4_PylontechMasterCodec_TxFormat_FullProfile_And_H1ToH4);
+            RunTest("Suite4_PylontechMasterCodec_ContextNoCollision_42HExtCap_44HNoClear62H_AndRtnEx", Suite4_PylontechMasterCodec_ContextNoCollision_42HExtCap_44HNoClear62H_AndRtnEx);
+            RunTest("Suite4_JbdMasterCodec_FullProfile_CellsNtc_CallbackId_AlarmTailClear_And0x84", Suite4_JbdMasterCodec_FullProfile_CellsNtc_CallbackId_AlarmTailClear_And0x84);
+            RunTest("Suite4_SmartScanner_PylontechAndJbd_EchoSlowPacketRtnAndCancel", Suite4_SmartScanner_PylontechAndJbd_EchoSlowPacketRtnAndCancel);
 
             // Suite 5: ParameterValidator, H9 & Interlocks
             RunTest("Suite5_ParameterValidator_CoreBounds", Suite5_ParameterValidator_CoreBounds);
@@ -3322,18 +3326,18 @@ namespace BMS_Protocol_Simulator
             AssertTrue(growattCodec is GrowattMasterCodec, "GrowattModbusHandler -> GrowattMasterCodec");
             AssertTrue(voltronicCodec is VoltronicMasterCodec, "VoltronicModbusHandler -> VoltronicMasterCodec");
             AssertTrue(shengyangCodec is ShengyangMasterCodec, "LibModbusHandler -> ShengyangMasterCodec");
-            AssertTrue(pylonCodec is LegacyHandlerMasterCodec, "PylontechAsciiHandler -> LegacyHandlerMasterCodec");
-            AssertTrue(jbdCodec is LegacyHandlerMasterCodec, "JbdBinaryHandler -> LegacyHandlerMasterCodec");
+            AssertTrue(pylonCodec is PylontechMasterCodec, "PylontechAsciiHandler -> PylontechMasterCodec");
+            AssertTrue(jbdCodec is JbdMasterCodec, "JbdBinaryHandler -> JbdMasterCodec");
 
-            // 2. All scan candidate IDs for the 4 Modbus codecs must be <= 15
-            IMasterProtocolCodec[] fourCodecs = new IMasterProtocolCodec[] { cvteCodec, growattCodec, voltronicCodec, shengyangCodec };
-            for (int c = 0; c < fourCodecs.Length; c++)
+            // 2. All scan candidate IDs for all 6 default codecs must be <= 15
+            IMasterProtocolCodec[] allSixCodecs = new IMasterProtocolCodec[] { cvteCodec, growattCodec, voltronicCodec, shengyangCodec, pylonCodec, jbdCodec };
+            for (int c = 0; c < allSixCodecs.Length; c++)
             {
-                byte[] ids = fourCodecs[c].GetScanAddressCandidates();
-                AssertTrue(ids != null && ids.Length >= 15, fourCodecs[c].ProtocolName + " has scan candidates");
+                byte[] ids = allSixCodecs[c].GetScanAddressCandidates();
+                AssertTrue(ids != null && ids.Length >= 1, allSixCodecs[c].ProtocolName + " has scan candidates");
                 for (int i = 0; i < ids.Length; i++)
                 {
-                    AssertTrue(ids[i] <= 15, fourCodecs[c].ProtocolName + " scan candidate <= 15 (got " + ids[i] + ")");
+                    AssertTrue(ids[i] <= 15, allSixCodecs[c].ProtocolName + " scan candidate <= 15 (got " + ids[i] + ")");
                 }
             }
 
@@ -3373,6 +3377,705 @@ namespace BMS_Protocol_Simulator
             AssertFalse(sySnap.MaxDischargeCurrent.HasValue, "Shengyang unpolled MaxDischargeCurrent.HasValue == false");
             AssertFalse(sySnap.CellCount.HasValue, "Shengyang unpolled CellCount.HasValue == false");
             AssertTrue(sySnap.CellVoltagesMv == null, "Shengyang unpolled CellVoltagesMv == null");
+        }
+
+        private static void Suite4_PylontechMasterCodec_TxFormat_FullProfile_And_H1ToH4()
+        {
+            PylontechMasterCodec codec = new PylontechMasterCodec();
+            PylontechAsciiHandler slave = new PylontechAsciiHandler();
+
+            // 1. Verify 60H..64H TX frames have LENGTH=0000 (D-H05) and ADR escaping/preservation
+            byte[] systemCmds = new byte[] { 0x60, 0x61, 0x62, 0x63, 0x64 };
+            for (int i = 0; i < systemCmds.Length; i++)
+            {
+                MasterPollRequest cmdReq = codec.BuildCommandRequest(2, systemCmds[i]);
+                string cmdAscii = Encoding.ASCII.GetString(cmdReq.FrameBytes);
+                AssertEqual(18, cmdAscii.Length, "Pylon 0x" + systemCmds[i].ToString("X2") + " TX length == 18");
+                AssertEqual("0000", cmdAscii.Substring(9, 4), "Pylon 0x" + systemCmds[i].ToString("X2") + " LENGTH=0000");
+                AssertTrue(PylonChecksum.Verify(cmdReq.FrameBytes), "Pylon 0x" + systemCmds[i].ToString("X2") + " TX checksum valid");
+            }
+
+            byte[] escapeIds = new byte[] { 0x00, 0x01, 0xFF };
+            for (int i = 0; i < escapeIds.Length; i++)
+            {
+                MasterPollRequest escReq = codec.BuildCommandRequest(escapeIds[i], 0x61);
+                string escAscii = Encoding.ASCII.GetString(escReq.FrameBytes);
+                AssertEqual((byte)0x02, escReq.TargetId, "Pylon ADR 0x" + escapeIds[i].ToString("X2") + " escapes to 0x02");
+                AssertEqual("02", escAscii.Substring(3, 2), "Pylon TX ADR field escapes to 02");
+            }
+
+            byte[] keepIds = new byte[] { 0x02, 0x12, 0x72 };
+            for (int i = 0; i < keepIds.Length; i++)
+            {
+                MasterPollRequest keepReq = codec.BuildCommandRequest(keepIds[i], 0x42);
+                string keepAscii = Encoding.ASCII.GetString(keepReq.FrameBytes);
+                AssertEqual(keepIds[i], keepReq.TargetId, "Pylon ADR 0x" + keepIds[i].ToString("X2") + " preserved");
+                AssertEqual(keepIds[i].ToString("X2"), keepAscii.Substring(3, 2), "Pylon TX ADR field preserved");
+                AssertEqual("E002" + keepIds[i].ToString("X2"), keepAscii.Substring(9, 6), "Pylon 42H INFO preserved");
+            }
+
+            // 2. Run 12-phase PollProfile.Full loopback against PylontechAsciiHandler (targetId = 2)
+            AssertEqual(4, codec.GetPhaseCount(PollProfile.Standard), "Pylontech Standard profile has 4 phases");
+            AssertEqual(12, codec.GetPhaseCount(PollProfile.Full), "Pylontech Full profile has 12 phases");
+
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 53.12;
+            model.Current = 25.00;
+            model.Temperature = 27.5;
+            model.SOC = 85.0;
+            model.SOH = 98.0;
+            model.RemainingCapacity = 85.0;
+            model.FullCapacity = 100.0;
+            model.MaxChargeCurrent = 60.0;
+            model.MaxDischargeCurrent = 80.0;
+            model.CVVoltage = 56.40;
+            model.CutoffVoltage = 42.50;
+            model.CycleCount = 123;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 40;
+            model.StatusChargeEnable = true;
+            model.StatusDischargeEnable = true;
+            model.StatusForceCharge = true;
+            model.StatusFullCharge = true;
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            List<PollTransaction> txs = RunPollPhasesThroughSlave(engine, codec, slave, model, 2, PollProfile.Full);
+            AssertEqual(12, txs.Count, "Pylontech Full profile ran 12 phases");
+            byte[] expectedCid2s = new byte[] { 0x61, 0x62, 0x63, 0x42, 0x44, 0x92, 0x60, 0x47, 0x4F, 0x51, 0x93, 0x96 };
+            for (int p = 0; p < expectedCid2s.Length; p++)
+            {
+                AssertEqual(expectedCid2s[p], txs[p].FunctionCode, "Pylontech Full phase " + p + " CID2");
+            }
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(53.12, snap.Voltage.Value, 0.01, "Pylontech Full Voltage");
+            AssertDoubleEqual(85.0, snap.SOC.Value, 0.1, "Pylontech Full SOC");
+            AssertDoubleEqual(98.0, snap.SOH.Value, 0.1, "Pylontech Full SOH");
+            AssertEqual(123, snap.CycleCount.Value, "Pylontech Full CycleCount");
+            AssertEqual(16, snap.CellCount.Value, "Pylontech Full CellCount");
+            AssertTrue(snap.CellVoltagesMv != null && snap.CellVoltagesMv.Length == 16, "Pylontech 42H 16S CellVoltagesMv");
+            AssertDoubleEqual(85.0, snap.RemainingCapacity.Value, 0.01, "Pylontech 42H RemCap");
+            AssertDoubleEqual(100.0, snap.FullCapacity.Value, 0.01, "Pylontech 42H FullCap");
+
+            // 61H 26 items & strict H1 0.01A signed current (+25.00A and -25.00A)
+            AssertEqual("53120", snap.ExtraFields["Pylon61_Volt_mV"], "Pylon61_Volt_mV");
+            AssertEqual("25.00", snap.ExtraFields["Pylon61_Curr_A"], "Pylon61_Curr_A +25.00A");
+            AssertEqual("85", snap.ExtraFields["Pylon61_SOC_Pct"], "Pylon61_SOC_Pct");
+            AssertEqual("123", snap.ExtraFields["Pylon61_AvgCycles"], "Pylon61_AvgCycles");
+            AssertEqual("123", snap.ExtraFields["Pylon61_MaxCycles"], "Pylon61_MaxCycles");
+            AssertEqual("98", snap.ExtraFields["Pylon61_AvgSOH_Pct"], "Pylon61_AvgSOH_Pct");
+            AssertEqual("98", snap.ExtraFields["Pylon61_MinSOH_Pct"], "Pylon61_MinSOH_Pct");
+            AssertTrue(snap.ExtraFields.ContainsKey("Pylon61_MaxCellV_mV"), "Pylon61_MaxCellV_mV present");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MaxCellV_Mod"], "Pylon61_MaxCellV_Mod");
+            AssertTrue(snap.ExtraFields.ContainsKey("Pylon61_MinCellV_mV"), "Pylon61_MinCellV_mV present");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MinCellV_Mod"], "Pylon61_MinCellV_Mod");
+            AssertEqual("40", snap.ExtraFields["CellDiff_mV"], "Pylon61 CellDiff_mV == 40");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_AvgCellTemp_C"], "Pylon61_AvgCellTemp_C");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MaxCellTemp_C"], "Pylon61_MaxCellTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MaxCellTemp_Mod"], "Pylon61_MaxCellTemp_Mod");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MinCellTemp_C"], "Pylon61_MinCellTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MinCellTemp_Mod"], "Pylon61_MinCellTemp_Mod");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_AvgMosTemp_C"], "Pylon61_AvgMosTemp_C");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MaxMosTemp_C"], "Pylon61_MaxMosTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MaxMosTemp_Mod"], "Pylon61_MaxMosTemp_Mod");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MinMosTemp_C"], "Pylon61_MinMosTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MinMosTemp_Mod"], "Pylon61_MinMosTemp_Mod");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_AvgBmsTemp_C"], "Pylon61_AvgBmsTemp_C");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MaxBmsTemp_C"], "Pylon61_MaxBmsTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MaxBmsTemp_Mod"], "Pylon61_MaxBmsTemp_Mod");
+            AssertEqual("27.5", snap.ExtraFields["Pylon61_MinBmsTemp_C"], "Pylon61_MinBmsTemp_C");
+            AssertEqual("0002", snap.ExtraFields["Pylon61_MinBmsTemp_Mod"], "Pylon61_MinBmsTemp_Mod");
+
+            BmsDataModel negCurrModel = new BmsDataModel { Voltage = 52.00, Current = -25.00, Temperature = 25.0, SOC = 60.0, SOH = 95.0 };
+            MasterPollRequest req61 = codec.BuildCommandRequest(2, 0x61);
+            byte[] resp61Pos = InvokeSlaveQuery(slave, req61.FrameBytes, model, 2);
+            MasterTelemetrySnapshot snap61Pos = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req61, resp61Pos, resp61Pos.Length, snap61Pos).Success, "61H +25.00A decoded");
+            AssertDoubleEqual(25.00, snap61Pos.Current.Value, 0.001, "61H H1 +25.00A");
+
+            byte[] resp61Neg = InvokeSlaveQuery(slave, req61.FrameBytes, negCurrModel, 2);
+            MasterTelemetrySnapshot snap61Neg = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req61, resp61Neg, resp61Neg.Length, snap61Neg).Success, "61H -25.00A decoded");
+            AssertDoubleEqual(-25.00, snap61Neg.Current.Value, 0.001, "61H H1 -25.00A");
+            AssertEqual("-25.00", snap61Neg.ExtraFields["Pylon61_Curr_A"], "Pylon61_Curr_A -25.00A");
+
+            // 63H positive & negative MaxDisI (Math.Abs((int)(short))/10.0)
+            MasterPollRequest req63 = codec.BuildCommandRequest(2, 0x63);
+            byte[] resp63Pos = InvokeSlaveQuery(slave, req63.FrameBytes, model, 2);
+            MasterTelemetrySnapshot snap63Pos = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req63, resp63Pos, resp63Pos.Length, snap63Pos).Success, "63H positive MaxDisI decoded");
+            AssertDoubleEqual(80.0, snap63Pos.MaxDischargeCurrent.Value, 0.01, "63H positive MaxDisI == 80.0A");
+
+            // Negative MaxDisI = -800 (0xFCE0 = -80.0A)
+            string info63Neg = "DC50A6040258FCE0F0";
+            int lchk63 = (~(((info63Neg.Length >> 8) & 0x0F) + ((info63Neg.Length >> 4) & 0x0F) + (info63Neg.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp63Neg = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk63, info63Neg.Length, info63Neg));
+            MasterTelemetrySnapshot snap63Neg = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req63, resp63Neg, resp63Neg.Length, snap63Neg).Success, "63H negative MaxDisI decoded");
+            AssertDoubleEqual(80.0, snap63Neg.MaxDischargeCurrent.Value, 0.01, "63H negative MaxDisI abs == 80.0A");
+
+            // 92H (no INFOFLAG, StatusForceCharge, StatusFullCharge)
+            MasterPollRequest req92 = codec.BuildCommandRequest(2, 0x92);
+            byte[] resp92 = InvokeSlaveQuery(slave, req92.FrameBytes, model, 2);
+            MasterTelemetrySnapshot snap92 = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req92, resp92, resp92.Length, snap92).Success, "92H decoded");
+            AssertEqual("0x02", snap92.ExtraFields["Pylon92_CmdVal"], "92H Pylon92_CmdVal");
+            AssertDoubleEqual(56.40, snap92.CVVoltage.Value, 0.01, "92H CVVoltage");
+            AssertDoubleEqual(42.50, snap92.CutoffVoltage.Value, 0.01, "92H CutoffVoltage");
+            AssertDoubleEqual(60.0, snap92.MaxChargeCurrent.Value, 0.01, "92H MaxChargeCurrent");
+            AssertDoubleEqual(80.0, snap92.MaxDischargeCurrent.Value, 0.01, "92H negative MaxDisI abs == 80.0A");
+            AssertEqual(true, snap92.StatusChargeEnable.Value, "92H StatusChargeEnable");
+            AssertEqual(true, snap92.StatusDischargeEnable.Value, "92H StatusDischargeEnable");
+            AssertEqual(true, snap92.StatusForceCharge.Value, "92H StatusForceCharge");
+            AssertEqual(true, snap92.StatusFullCharge.Value, "92H StatusFullCharge");
+
+            // 60H / 51H / 93H / 96H / 4FH / 47H fields from Full profile
+            AssertEqual("Force_L", snap.BatteryModel, "60H/51H BatteryModel");
+            AssertEqual("Pylon", snap.ManufacturerName, "60H/51H ManufacturerName");
+            AssertEqual("1", snap.ExtraFields["Pylon60_PackCount"], "60H PackCount");
+            AssertEqual("PYLON20260817001", snap.ExtraFields["Pylon60_Barcode1"], "60H Barcode1");
+            AssertEqual("V2.0", snap.ExtraFields["ProtocolVersion"], "4FH ProtocolVersion");
+            AssertEqual("0x02", snap.ExtraFields["Pylon93_CmdVal"], "93H CmdVal");
+            AssertEqual("PYLON20260817001", snap.SerialNumber, "93H SerialNumber");
+            AssertEqual("0x02", snap.ExtraFields["Pylon96_CmdVal"], "96H CmdVal");
+            AssertEqual("V1.0", snap.FirmwareVersion, "96H FirmwareVersion");
+            AssertEqual("000100", snap.ExtraFields["Pylon96_MainlineVer"], "96H MainlineVer");
+            AssertEqual("0x00", snap.RawBitmaps["Pylon47_InfoFlag"], "47H InfoFlag");
+            AssertEqual("3650", snap.ExtraFields["Pylon47_CellOV_mV"], "47H CellOV_mV");
+            AssertEqual("3050", snap.ExtraFields["Pylon47_CellUVAlarm_mV"], "47H CellUVAlarm_mV");
+            AssertEqual("2500", snap.ExtraFields["Pylon47_CellUVProt_mV"], "47H CellUVProt_mV");
+            AssertEqual("55.0", snap.ExtraFields["Pylon47_ChgHT_C"], "47H ChgHT_C");
+            AssertEqual("0.0", snap.ExtraFields["Pylon47_ChgLT_C"], "47H ChgLT_C");
+            AssertEqual("60.0", snap.ExtraFields["Pylon47_MaxChgI_A"], "47H MaxChgI_A");
+            AssertEqual("60.0", snap.ExtraFields["Pylon47_DisHT_C"], "47H DisHT_C");
+            AssertEqual("-10.0", snap.ExtraFields["Pylon47_DisLT_C"], "47H DisLT_C");
+            AssertEqual("-80.0", snap.ExtraFields["Pylon47_MaxDisI_A"], "47H MaxDisI_A");
+            AssertEqual((ushort)3650, snap.RawRegisters["Pylon47_01"], "47H RawRegisters[Pylon47_01]");
+            AssertEqual((ushort)0xFCE0, snap.RawRegisters["Pylon47_12"], "47H RawRegisters[Pylon47_12]");
+
+            // 64H command ACK (BuildCommandRequest(2, 0x64))
+            MasterPollRequest req64 = codec.BuildCommandRequest(2, 0x64);
+            AssertEqual("0000", Encoding.ASCII.GetString(req64.FrameBytes).Substring(9, 4), "64H TX LENGTH=0000");
+            FakeLoopbackTransport t64 = new FakeLoopbackTransport();
+            t64.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (slave.TryProcessQuery(tx, tx.Length, model, false, 2, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            PollTransaction tx64 = engine.ExecuteTransaction(t64, codec, req64);
+            AssertEqual(PollTransactionStatus.Completed, tx64.Status, "64H command ACK Completed");
+            AssertEqual("OK", engine.GetSnapshotCopy().ExtraFields["Pylon64_ShutdownAck"], "64H ShutdownAck == OK");
+        }
+
+        private static void Suite4_PylontechMasterCodec_ContextNoCollision_42HExtCap_44HNoClear62H_AndRtnEx()
+        {
+            PylontechMasterCodec codec = new PylontechMasterCodec();
+            PylontechAsciiHandler slave = new PylontechAsciiHandler();
+            BmsDataModel model = new BmsDataModel { Voltage = 52.80, Current = 10.0, SOC = 75.0, CellCount = 16 };
+
+            // 1. Context-bound zero collision: 60H vs 61H (both 98 hex)
+            MasterPollRequest req60 = codec.BuildCommandRequest(2, 0x60);
+            MasterPollRequest req61 = codec.BuildCommandRequest(2, 0x61);
+            byte[] resp60 = InvokeSlaveQuery(slave, req60.FrameBytes, model, 2);
+            MasterTelemetrySnapshot snap60Only = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req60, resp60, resp60.Length, snap60Only).Success, "60H context decoded");
+            AssertEqual("Force_L", snap60Only.BatteryModel, "60H sets BatteryModel");
+            AssertFalse(snap60Only.Voltage.HasValue, "60H does not collide with 61H Voltage");
+            AssertFalse(snap60Only.ExtraFields.ContainsKey("Pylon61_Volt_mV"), "60H does not populate Pylon61_*");
+
+            // Craft a 61H frame starting with "4C31" (19505mV) that legacy heuristics misclassified as 60H
+            byte[] resp61Real = InvokeSlaveQuery(slave, req61.FrameBytes, model, 2);
+            string ascii61 = Encoding.ASCII.GetString(resp61Real);
+            string info61Trick = "4C31" + ascii61.Substring(17, 94);
+            byte[] resp61Trick = BuildPylonFrame("20024600" + ascii61.Substring(9, 4) + info61Trick);
+            MasterTelemetrySnapshot snap61Only = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req61, resp61Trick, resp61Trick.Length, snap61Only).Success, "61H starting with 4C31 decoded via context");
+            AssertDoubleEqual(19.505, snap61Only.Voltage.Value, 0.001, "61H context decodes 0x4C31 as 19.505V");
+            AssertTrue(snap61Only.BatteryModel == null, "61H does not collide with 60H BatteryModel");
+
+            // Context-bound zero collision: 42H vs 44H (both M-prefixed)
+            MasterPollRequest req42 = codec.BuildCommandRequest(2, 0x42);
+            MasterPollRequest req44 = codec.BuildCommandRequest(2, 0x44);
+            byte[] resp42 = InvokeSlaveQuery(slave, req42.FrameBytes, model, 2);
+            byte[] resp44 = InvokeSlaveQuery(slave, req44.FrameBytes, model, 2);
+
+            MasterTelemetrySnapshot snap42Only = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req42, resp42, resp42.Length, snap42Only).Success, "42H context decoded");
+            AssertEqual(16, snap42Only.CellCount.Value, "42H sets CellCount");
+            AssertFalse(snap42Only.RawBitmaps.ContainsKey("Pylon44_DataFlag"), "42H does not populate Pylon44_DataFlag");
+
+            MasterTelemetrySnapshot snap44Only = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req44, resp44, resp44.Length, snap44Only).Success, "44H context decoded");
+            AssertTrue(snap44Only.RawBitmaps.ContainsKey("Pylon44_DataFlag"), "44H populates Pylon44_DataFlag");
+            AssertFalse(snap44Only.CellCount.HasValue, "44H does not populate 42H CellCount");
+            AssertTrue(snap44Only.CellVoltagesMv == null, "44H does not populate 42H CellVoltagesMv");
+
+            // 2. 62H: Alarm2 Bit7 sets Pylon62_TempDiffWarn="true" and does NOT set WarnVoltDiff; Alarm2 Bit4 sets Pylon62_InternalCommErr="true"
+            MasterPollRequest req62 = codec.BuildCommandRequest(2, 0x62);
+            // INFO: Alarm1=0x00, Alarm2=0x90 (Bit7+Bit4), Protect1=0x00, Protect2=0x00; lenid=8 -> lchk=8 -> 8008
+            byte[] resp62Warn = BuildPylonFrame("20024600800800900000");
+            MasterTelemetrySnapshot snap62Warn = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req62, resp62Warn, resp62Warn.Length, snap62Warn).Success, "62H Alarm2 Bit7+Bit4 decoded");
+            AssertEqual("true", snap62Warn.ExtraFields["Pylon62_TempDiffWarn"], "62H Alarm2 Bit7 sets Pylon62_TempDiffWarn");
+            AssertFalse(snap62Warn.WarnVoltDiff.Value, "62H Alarm2 Bit7 must NOT set WarnVoltDiff");
+            AssertEqual("true", snap62Warn.ExtraFields["Pylon62_InternalCommErr"], "62H Alarm2 Bit4 sets Pylon62_InternalCommErr");
+
+            // 3. 44H non-clobber invariant: 62H sets ProtOverVolt=true & ProtSystemFault=true; normal 44H (with optional Status6) must NOT clear them
+            // INFO: Alarm1=0x00, Alarm2=0x00, Protect1=0x80 (OV), Protect2=0x08 (SystemFault)
+            byte[] resp62Prot = BuildPylonFrame("20024600800800008008");
+            MasterTelemetrySnapshot mergeSnap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req62, resp62Prot, resp62Prot.Length, mergeSnap).Success, "62H protection decoded");
+            AssertEqual(true, mergeSnap.ProtOverVolt.Value, "62H sets ProtOverVolt == true");
+            AssertEqual(true, mergeSnap.ProtSystemFault.Value, "62H sets ProtSystemFault == true");
+
+            // Normal 44H with optional Status6 (0x5A): M=1, N=1, ChgI=0, ModV=0, DisI=0, St1=0, St2=0x06, St3=0, St4=0, St5=0, St6=0x5A (30 hex chars)
+            string info44WithSt6 = "00020100010000000000060000005A";
+            int lchk44 = (~(((info44WithSt6.Length >> 8) & 0x0F) + ((info44WithSt6.Length >> 4) & 0x0F) + (info44WithSt6.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp44St6 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk44, info44WithSt6.Length, info44WithSt6));
+            AssertTrue(codec.DecodeResponse(req44, resp44St6, resp44St6.Length, mergeSnap).Success, "Normal 44H with Status6 decoded");
+            AssertEqual("0x5A", mergeSnap.RawBitmaps["Pylon44_Status6"], "44H optional Status6 recorded");
+            AssertEqual(true, mergeSnap.ProtOverVolt.Value, "44H MUST NOT clear 62H ProtOverVolt");
+            AssertEqual(true, mergeSnap.ProtSystemFault.Value, "44H MUST NOT clear 62H ProtSystemFault");
+
+            // 4. 42H: INFOFLAG=0x11, 1mAh (UserDef=0x02), UserDef=0x04 24-bit (>65.535Ah), and NEVER overwrites SOC
+            MasterTelemetrySnapshot snap42 = new MasterTelemetrySnapshot { SOC = 88.0 };
+            // INFOFLAG=11, CmdVal=02, M=1(0D48=3400mV), N=1(0BA5=2981->25.0C), I=0064(10.0A), V=CE40(52.800V), Rem1=AFC8(45000mAh=45Ah), UserDef=02, Tot1=C350(50000mAh=50Ah), Cyc=001E(30)
+            string info42Small = "1102010D48010BA50064CE40AFC802C350001E";
+            int lchk42s = (~(((info42Small.Length >> 8) & 0x0F) + ((info42Small.Length >> 4) & 0x0F) + (info42Small.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp42Small = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk42s, info42Small.Length, info42Small));
+            AssertTrue(codec.DecodeResponse(req42, resp42Small, resp42Small.Length, snap42).Success, "42H INFOFLAG=0x11 & UserDef=0x02 decoded");
+            AssertEqual("0x11", snap42.RawBitmaps["Pylon42_InfoFlag"], "42H INFOFLAG == 0x11");
+            AssertDoubleEqual(45.0, snap42.RemainingCapacity.Value, 0.001, "42H 1mAh UserDef=0x02 RemCap == 45.0Ah");
+            AssertDoubleEqual(50.0, snap42.FullCapacity.Value, 0.001, "42H 1mAh UserDef=0x02 FullCap == 50.0Ah");
+            AssertDoubleEqual(88.0, snap42.SOC.Value, 0.001, "42H UserDef=0x02 MUST NOT overwrite SOC");
+
+            // UserDef=0x04 24-bit RemCap2=120000mAh (0x01D4C0 = 120.0Ah), TotCap2=150000mAh (0x0249F0 = 150.0Ah)
+            string info42Ext = "1102010D48010BA50064CE40FFFF04FFFF001E01D4C00249F0";
+            int lchk42e = (~(((info42Ext.Length >> 8) & 0x0F) + ((info42Ext.Length >> 4) & 0x0F) + (info42Ext.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp42Ext = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk42e, info42Ext.Length, info42Ext));
+            AssertTrue(codec.DecodeResponse(req42, resp42Ext, resp42Ext.Length, snap42).Success, "42H UserDef=0x04 24-bit decoded");
+            AssertDoubleEqual(120.0, snap42.RemainingCapacity.Value, 0.001, "42H 24-bit RemCap2 == 120.0Ah");
+            AssertDoubleEqual(150.0, snap42.FullCapacity.Value, 0.001, "42H 24-bit TotCap2 == 150.0Ah");
+            AssertDoubleEqual(88.0, snap42.SOC.Value, 0.001, "42H UserDef=0x04 MUST NOT overwrite SOC");
+
+            // 5. RTN != "00" (01, 03, 04, 90, 91) and bad LCHKSUM / CHKSUM do not pollute snapshot
+            long framesBefore = snap42.SuccessfulFrames;
+            string[] errRtns = new string[] { "01", "03", "04", "90", "91" };
+            for (int i = 0; i < errRtns.Length; i++)
+            {
+                byte[] rtnFrame = BuildPylonFrame("200246" + errRtns[i] + "0000");
+                MasterDecodeResult rtnDec = codec.DecodeResponse(req61, rtnFrame, rtnFrame.Length, snap42);
+                AssertFalse(rtnDec.Success, "Pylon RTN=" + errRtns[i] + " must fail");
+                AssertTrue(rtnDec.IsProtocolException, "Pylon RTN=" + errRtns[i] + " IsProtocolException");
+                AssertTrue(rtnDec.ErrorReason.Contains("RTN=" + errRtns[i]), "Pylon RTN=" + errRtns[i] + " ErrorReason");
+            }
+
+            // Bad LCHKSUM (LENID=0x000, wrong LCHK=1 -> "1000", valid outer CHKSUM)
+            byte[] badLchkFrame = BuildPylonFrame("200246001000");
+            MasterDecodeResult badLchkDec = codec.DecodeResponse(req61, badLchkFrame, badLchkFrame.Length, snap42);
+            AssertFalse(badLchkDec.Success, "Bad LCHKSUM must fail");
+            AssertTrue(badLchkDec.IsChecksumError, "Bad LCHKSUM sets IsChecksumError");
+
+            // Bad outer CHKSUM
+            byte[] badChkFrame = (byte[])resp61Real.Clone();
+            badChkFrame[badChkFrame.Length - 2] = (byte)(badChkFrame[badChkFrame.Length - 2] == '0' ? '1' : '0');
+            MasterDecodeResult badChkDec = codec.DecodeResponse(req61, badChkFrame, badChkFrame.Length, snap42);
+            AssertFalse(badChkDec.Success, "Bad CHKSUM must fail");
+            AssertTrue(badChkDec.IsChecksumError, "Bad CHKSUM sets IsChecksumError");
+
+            AssertEqual(framesBefore, snap42.SuccessfulFrames, "RTN/checksum errors must not increment SuccessfulFrames");
+            AssertDoubleEqual(88.0, snap42.SOC.Value, 0.001, "RTN/checksum errors must preserve SOC");
+            AssertDoubleEqual(120.0, snap42.RemainingCapacity.Value, 0.001, "RTN/checksum errors must preserve RemainingCapacity");
+        }
+
+        private static void Suite4_JbdMasterCodec_FullProfile_CellsNtc_CallbackId_AlarmTailClear_And0x84()
+        {
+            JbdMasterCodec codec = new JbdMasterCodec();
+            JbdBinaryHandler slave = new JbdBinaryHandler();
+
+            AssertEqual(2, codec.GetPhaseCount(PollProfile.Standard), "JBD Standard profile has 2 phases");
+            AssertEqual(8, codec.GetPhaseCount(PollProfile.Full), "JBD Full profile has 8 phases");
+
+            // 1. 8-phase PollProfile.Full loopback against JbdBinaryHandler (Current=400A -> FET Bit7=1 100mA mode)
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 52.40;
+            model.Current = 400.0;
+            model.Temperature = 27.5;
+            model.SOC = 80.0;
+            model.RemainingCapacity = 200.0;
+            model.FullCapacity = 300.0;
+            model.MaxChargeCurrent = 350.0;
+            model.MaxDischargeCurrent = 400.0;
+            model.CVVoltage = 56.00;
+            model.CutoffVoltage = 42.00;
+            model.CycleCount = 88;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 64;
+            model.StatusChargeEnable = true;
+            model.StatusDischargeEnable = true;
+            model.StatusBalancing = true;
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            List<PollTransaction> txs = RunPollPhasesThroughSlave(engine, codec, slave, model, 1, PollProfile.Full);
+            AssertEqual(8, txs.Count, "JBD Full profile ran 8 phases");
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(52.40, snap.Voltage.Value, 0.01, "JBD 0x03 Voltage");
+            AssertDoubleEqual(400.0, snap.Current.Value, 0.1, "JBD 0x03 FET Bit7=1 Current == 400.0A");
+            AssertDoubleEqual(200.0, snap.RemainingCapacity.Value, 0.1, "JBD 0x03 FET Bit7=1 RemCap == 200.0Ah");
+            AssertDoubleEqual(300.0, snap.FullCapacity.Value, 0.1, "JBD 0x03 FET Bit7=1 FullCap == 300.0Ah");
+            AssertDoubleEqual(80.0, snap.SOC.Value, 0.1, "JBD 0x03 SOC");
+            AssertEqual(88, snap.CycleCount.Value, "JBD 0x03 CycleCount");
+            AssertEqual(true, snap.StatusBalancing.Value, "JBD 0x03 StatusBalancing");
+            AssertEqual(true, snap.StatusChargeEnable.Value, "JBD 0x03 StatusChargeEnable");
+            AssertEqual(true, snap.StatusDischargeEnable.Value, "JBD 0x03 StatusDischargeEnable");
+            AssertEqual("0x83", snap.RawBitmaps["Jbd03_Fet"], "JBD 0x03 FET Bit7=1 == 0x83");
+            AssertTrue(snap.TemperaturesC != null && snap.TemperaturesC.Length == 2, "JBD 0x03 2 NTCs from slave");
+            AssertEqual("27.5", snap.ExtraFields["Ntc1_C"], "JBD 0x03 Ntc1_C");
+            AssertEqual("27.5", snap.ExtraFields["Ntc2_C"], "JBD 0x03 Ntc2_C");
+
+            AssertEqual(16, snap.CellCount.Value, "JBD 0x04 CellCount == 16");
+            AssertTrue(snap.CellVoltagesMv != null && snap.CellVoltagesMv.Length == 16, "JBD 0x04 16S CellVoltagesMv");
+            AssertEqual("64", snap.ExtraFields["CellDiff_mV"], "JBD 0x04 CellDiff_mV == 64");
+
+            AssertEqual("JBD-UP16S012-V12", snap.HardwareVersion, "JBD 0x05 HardwareVersion");
+            AssertEqual("JBD-UP16S012-V12", snap.BatteryModel, "JBD 0x05 BatteryModel");
+            AssertEqual((ushort)1, snap.RawRegisters["JbdAA_11"], "JBD 0xAA ResetCount == 1");
+            AssertEqual("1", snap.ExtraFields["JbdAA_ResetCount"], "JBD 0xAA ExtraFields ResetCount");
+            AssertEqual((ushort)0x0000, snap.RawRegisters["Jbd00_Chip"], "JBD 0x00 Chip == 0x0000");
+            AssertEqual("TI (0x0000)", snap.ExtraFields["Jbd00_ChipScheme"], "JBD 0x00 ChipScheme");
+
+            AssertDoubleEqual(56.00, snap.CVVoltage.Value, 0.01, "JBD 0xFA 0x0000+32 CVVoltage");
+            AssertDoubleEqual(42.00, snap.CutoffVoltage.Value, 0.01, "JBD 0xFA 0x0000+32 CutoffVoltage");
+            AssertDoubleEqual(350.0, snap.MaxChargeCurrent.Value, 0.1, "JBD 0xFA 0x0000+32 MaxChargeCurrent");
+            AssertDoubleEqual(400.0, snap.MaxDischargeCurrent.Value, 0.1, "JBD 0xFA 0x0000+32 MaxDischargeCurrent");
+            AssertTrue(snap.RawBitmaps.ContainsKey("JbdFA_FuncConfig"), "JBD 0xFA 0x0000+32 FuncConfig");
+            AssertTrue(snap.RawBitmaps.ContainsKey("JbdFA_NtcMask"), "JBD 0xFA 0x0000+32 NtcMask");
+            AssertEqual("DGJBD", snap.ManufacturerName, "JBD 0xFA 0x0038 ManufacturerName");
+            AssertEqual("SN2026110500123", snap.SerialNumber, "JBD 0xFA 0x0058 SerialNumber");
+
+            // 0xFA 0x0048+16 BmsCode
+            MasterPollRequest req0048 = codec.BuildReadParamRequest(0x0048, 16);
+            byte[] resp0048 = InvokeSlaveQuery(slave, req0048.FrameBytes, model, 1);
+            MasterTelemetrySnapshot snap0048 = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req0048, resp0048, resp0048.Length, snap0048).Success, "JBD 0xFA 0x0048 decoded");
+            AssertEqual("JBD-BMS-V12-PROT", snap0048.ExtraFields["JbdFA_BmsCode"], "JBD 0xFA 0x0048 BmsCode");
+
+            // Multi-NTC (4 NTCs) check on 0x03
+            byte[] ntc4Data = new byte[23 + 4 * 2];
+            ntc4Data[0] = 0x14; ntc4Data[1] = 0xA0; // 52.80V
+            ntc4Data[19] = 85;  // SOC 85%
+            ntc4Data[20] = 0x03;
+            ntc4Data[21] = 16;
+            ntc4Data[22] = 4;   // 4 NTCs
+            ushort[] ntcKs = new ushort[] { 2981, 2996, 3011, 3036 }; // 25.0, 26.5, 28.0, 30.5 C
+            for (int i = 0; i < 4; i++)
+            {
+                ntc4Data[23 + i * 2] = (byte)(ntcKs[i] >> 8);
+                ntc4Data[24 + i * 2] = (byte)(ntcKs[i] & 0xFF);
+            }
+            byte[] ntc4Resp = JbdChecksum.BuildResponse(0x03, 0x00, ntc4Data);
+            MasterTelemetrySnapshot ntc4Snap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(codec.BuildPollRequest(1, 0, PollProfile.Standard), ntc4Resp, ntc4Resp.Length, ntc4Snap).Success, "JBD 4-NTC 0x03 decoded");
+            AssertEqual(4, ntc4Snap.TemperaturesC.Length, "JBD 4-NTC array length == 4");
+            AssertEqual("25.0", ntc4Snap.ExtraFields["Ntc1_C"], "JBD Ntc1_C");
+            AssertEqual("26.5", ntc4Snap.ExtraFields["Ntc2_C"], "JBD Ntc2_C");
+            AssertEqual("28.0", ntc4Snap.ExtraFields["Ntc3_C"], "JBD Ntc3_C");
+            AssertEqual("30.5", ntc4Snap.ExtraFields["Ntc4_C"], "JBD Ntc4_C");
+            AssertDoubleEqual(27.5, ntc4Snap.Temperature.Value, 0.1, "JBD 4-NTC avg temperature");
+
+            // 2. End-to-end 4-byte CALLBACK_ID (0xAA, 0xBB, 0xCC, 0xDD) via MasterPollingEngine + FakeLoopbackTransport
+            byte[] cbBytes = new byte[] { 0xAA, 0xBB, 0xCC, 0xDD };
+            MasterPollingEngine cbEngine = new MasterPollingEngine();
+            FakeLoopbackTransport cbTransport = new FakeLoopbackTransport();
+            cbTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (slave.TryProcessQuery(tx, tx.Length, model, false, 1, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            MasterPollRequest cbReq = new MasterPollRequest
+            {
+                TargetId = 1,
+                PollPhase = 0,
+                TotalPhases = 1,
+                FunctionCode = 0x03,
+                RequestTag = "CMD=0x03+CB",
+                FrameBytes = JbdChecksum.BuildRequest(0xA5, 0x03, new byte[0], cbBytes)
+            };
+            PollTransaction cbTx = cbEngine.ExecuteTransaction(cbTransport, codec, cbReq);
+            AssertEqual(PollTransactionStatus.Completed, cbTx.Status, "JBD CALLBACK_ID tx Completed");
+            AssertEqual("AABBCCDD", cbEngine.GetSnapshotCopy().ExtraFields["JbdCallbackId"], "JbdCallbackId == AABBCCDD");
+            CaptureRecord[] cbRecords = cbEngine.CaptureBuffer.SnapshotAll();
+            int busNoiseCount = 0;
+            for (int i = 0; i < cbRecords.Length; i++)
+            {
+                if (cbRecords[i].Kind == CaptureRecordKind.BusNoise) busNoiseCount++;
+            }
+            AssertEqual(0, busNoiseCount, "JBD CALLBACK_ID produces 0 BusNoise records");
+
+            // 3. 0x03 short frame (without 9B alarm tail)
+            byte[] short03Data = new byte[23 + 2 * 2];
+            short03Data[0] = 0x14; short03Data[1] = 0xA0; // 52.80V
+            short03Data[19] = 77;
+            short03Data[20] = 0x03;
+            short03Data[21] = 16;
+            short03Data[22] = 2;
+            short03Data[23] = (byte)(2981 >> 8); short03Data[24] = (byte)(2981 & 0xFF);
+            short03Data[25] = (byte)(2981 >> 8); short03Data[26] = (byte)(2981 & 0xFF);
+            byte[] short03Resp = JbdChecksum.BuildResponse(0x03, 0x00, short03Data);
+            MasterPollRequest req03 = codec.BuildPollRequest(1, 0, PollProfile.Standard);
+
+            MasterTelemetrySnapshot freshShortSnap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req03, short03Resp, short03Resp.Length, freshShortSnap).Success, "JBD short 0x03 on fresh snapshot decoded");
+            AssertFalse(freshShortSnap.WarnSingleOverVolt.HasValue, "Fresh short 0x03 WarnSingleOverVolt == null");
+            AssertFalse(freshShortSnap.WarnSingleUnderVolt.HasValue, "Fresh short 0x03 WarnSingleUnderVolt == null");
+            AssertFalse(freshShortSnap.WarnGlobalOverVolt.HasValue, "Fresh short 0x03 WarnGlobalOverVolt == null");
+            AssertFalse(freshShortSnap.WarnGlobalUnderVolt.HasValue, "Fresh short 0x03 WarnGlobalUnderVolt == null");
+            AssertFalse(freshShortSnap.WarnOverCurrent.HasValue, "Fresh short 0x03 WarnOverCurrent == null");
+            AssertFalse(freshShortSnap.WarnHighTemp.HasValue, "Fresh short 0x03 WarnHighTemp == null");
+            AssertFalse(freshShortSnap.WarnLowTemp.HasValue, "Fresh short 0x03 WarnLowTemp == null");
+            AssertFalse(freshShortSnap.WarnVoltDiff.HasValue, "Fresh short 0x03 WarnVoltDiff == null");
+            AssertFalse(freshShortSnap.WarnLowCapacity.HasValue, "Fresh short 0x03 WarnLowCapacity == null");
+
+            // Prior 0x03 with alarms -> subsequent short 0x03 without alarm tail clears Warn* to false
+            BmsDataModel alarmModel = new BmsDataModel
+            {
+                Voltage = 53.00,
+                SOC = 80.0,
+                WarnSingleOverVolt = true,
+                WarnVoltDiff = true,
+                WarnHighTemp = true
+            };
+            byte[] alarm03Resp = InvokeSlaveQuery(slave, req03.FrameBytes, alarmModel, 1);
+            MasterTelemetrySnapshot clearSnap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req03, alarm03Resp, alarm03Resp.Length, clearSnap).Success, "JBD alarm 0x03 decoded");
+            AssertEqual(true, clearSnap.WarnSingleOverVolt.Value, "JBD prior 0x03 WarnSingleOverVolt == true");
+            AssertEqual(true, clearSnap.WarnVoltDiff.Value, "JBD prior 0x03 WarnVoltDiff == true");
+            AssertTrue(clearSnap.RawBitmaps.ContainsKey("Jbd03_Alarm"), "JBD prior 0x03 Jbd03_Alarm present");
+
+            AssertTrue(codec.DecodeResponse(req03, short03Resp, short03Resp.Length, clearSnap).Success, "JBD subsequent short 0x03 decoded");
+            AssertEqual(false, clearSnap.WarnSingleOverVolt.Value, "JBD short 0x03 clears WarnSingleOverVolt to false");
+            AssertEqual(false, clearSnap.WarnSingleUnderVolt.Value, "JBD short 0x03 clears WarnSingleUnderVolt to false");
+            AssertEqual(false, clearSnap.WarnGlobalOverVolt.Value, "JBD short 0x03 clears WarnGlobalOverVolt to false");
+            AssertEqual(false, clearSnap.WarnGlobalUnderVolt.Value, "JBD short 0x03 clears WarnGlobalUnderVolt to false");
+            AssertEqual(false, clearSnap.WarnOverCurrent.Value, "JBD short 0x03 clears WarnOverCurrent to false");
+            AssertEqual(false, clearSnap.WarnHighTemp.Value, "JBD short 0x03 clears WarnHighTemp to false");
+            AssertEqual(false, clearSnap.WarnLowTemp.Value, "JBD short 0x03 clears WarnLowTemp to false");
+            AssertEqual(false, clearSnap.WarnVoltDiff.Value, "JBD short 0x03 clears WarnVoltDiff to false");
+            AssertEqual(false, clearSnap.WarnLowCapacity.Value, "JBD short 0x03 clears WarnLowCapacity to false");
+            AssertFalse(clearSnap.RawBitmaps.ContainsKey("Jbd03_Alarm"), "JBD short 0x03 removes Jbd03_Alarm");
+
+            // 4. 0x84 exception response (status == 0x84)
+            MasterTelemetrySnapshot snap84 = engine.GetSnapshotCopy();
+            long framesBefore84 = snap84.SuccessfulFrames;
+            FakeLoopbackTransport ex84Transport = new FakeLoopbackTransport();
+            ex84Transport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, JbdChecksum.BuildResponse(0x03, 0x84, new byte[0])) };
+            };
+            PollTransaction tx84 = engine.ExecuteTransaction(ex84Transport, codec, req03);
+            AssertEqual(PollTransactionStatus.ExceptionResponse, tx84.Status, "JBD 0x84 returns ExceptionResponse");
+            AssertTrue(tx84.DecodedSummary != null && tx84.DecodedSummary.Contains("修改工厂密码失败"), "JBD 0x84 summary mentions 修改工厂密码失败");
+            MasterTelemetrySnapshot after84 = engine.GetSnapshotCopy();
+            AssertEqual(framesBefore84, after84.SuccessfulFrames, "JBD 0x84 does not increment SuccessfulFrames");
+            AssertEqual(1L, after84.ExceptionFrames, "JBD 0x84 increments ExceptionFrames");
+            AssertDoubleEqual(52.40, after84.Voltage.Value, 0.01, "JBD 0x84 preserves Voltage");
+            AssertEqual("SN2026110500123", after84.SerialNumber, "JBD 0x84 preserves SerialNumber");
+
+            // 5. 0x00 TX echo rejection: echo DD A5 00 00 00 00 77 (and DD A5 00 00 FF FF 77) before real 0x00 response
+            MasterPollRequest req00 = codec.BuildPollRequest(1, 4, PollProfile.Full);
+            AssertEqual((byte)0x00, req00.FunctionCode, "JBD Full phase 4 == 0x00");
+            byte[] real00Resp = InvokeSlaveQuery(slave, req00.FrameBytes, model, 1);
+
+            byte[][] echoVariants = new byte[][]
+            {
+                new byte[] { 0xDD, 0xA5, 0x00, 0x00, 0x00, 0x00, 0x77 },
+                new byte[] { 0xDD, 0xA5, 0x00, 0x00, 0xFF, 0xFF, 0x77 }
+            };
+            for (int v = 0; v < echoVariants.Length; v++)
+            {
+                MasterPollingEngine echo00Engine = new MasterPollingEngine();
+                FakeLoopbackTransport echo00Transport = new FakeLoopbackTransport();
+                byte[] echoBytes = echoVariants[v];
+                echo00Transport.ResponseHandler = delegate(byte[] tx)
+                {
+                    return new List<ScheduledChunk>
+                    {
+                        new ScheduledChunk(1, echoBytes),
+                        new ScheduledChunk(2, real00Resp)
+                    };
+                };
+                MasterPollRequest req00Variant = new MasterPollRequest
+                {
+                    TargetId = 1,
+                    PollPhase = 4,
+                    TotalPhases = 8,
+                    FunctionCode = 0x00,
+                    RequestTag = "CMD=0x00",
+                    FrameBytes = (byte[])echoBytes.Clone()
+                };
+                PollTransaction echo00Tx = echo00Engine.ExecuteTransaction(echo00Transport, codec, req00Variant);
+                AssertEqual(PollTransactionStatus.Completed, echo00Tx.Status, "JBD 0x00 skips echo variant " + v + " and completes");
+                MasterTelemetrySnapshot echo00Snap = echo00Engine.GetSnapshotCopy();
+                AssertEqual((ushort)0x0000, echo00Snap.RawRegisters["Jbd00_Chip"], "JBD 0x00 echo variant " + v + " decoded real chip");
+                AssertEqual("TI (0x0000)", echo00Snap.ExtraFields["Jbd00_ChipScheme"], "JBD 0x00 echo variant " + v + " decoded real scheme");
+            }
+        }
+
+        private static void Suite4_SmartScanner_PylontechAndJbd_EchoSlowPacketRtnAndCancel()
+        {
+            MasterPollingEngine engine = new MasterPollingEngine();
+            BmsDataModel model = new BmsDataModel { Voltage = 53.00, Current = 10.0, SOC = 80.0 };
+
+            // 1. Pylontech Smart Scanner
+            PylontechMasterCodec pylonCodec = new PylontechMasterCodec();
+            PylontechAsciiHandler pylonSlave = new PylontechAsciiHandler();
+
+            byte[] pylonDefaultIds = pylonCodec.GetScanAddressCandidates();
+            AssertEqual(14, pylonDefaultIds.Length, "Pylon default scan candidates == 14");
+            for (int i = 0; i < pylonDefaultIds.Length; i++)
+            {
+                AssertEqual((byte)(i + 2), pylonDefaultIds[i], "Pylon default candidate " + i);
+                AssertTrue(pylonDefaultIds[i] <= 15, "Pylon default candidate <= 15");
+            }
+
+            byte[] pylonExtStatic = PylontechMasterCodec.GetExtendedScanAddressCandidates();
+            AssertEqual(21, pylonExtStatic.Length, "Pylon static extended scan candidates == 21");
+            pylonCodec.UseExtendedScanAddresses = true;
+            byte[] pylonExtIds = pylonCodec.GetScanAddressCandidates();
+            AssertEqual(21, pylonExtIds.Length, "Pylon UseExtendedScanAddresses == 21");
+            byte[] expectedExtTail = new byte[] { 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72 };
+            for (int i = 0; i < expectedExtTail.Length; i++)
+            {
+                AssertEqual(expectedExtTail[i], pylonExtIds[14 + i], "Pylon extended candidate " + (14 + i));
+            }
+            pylonCodec.UseExtendedScanAddresses = false;
+
+            // Echo -> 0 packs
+            FakeLoopbackTransport pylonEchoTransport = new FakeLoopbackTransport();
+            pylonEchoTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, (byte[])tx.Clone()) };
+            };
+            AssertEqual(0, engine.RunScan(pylonEchoTransport, pylonCodec, null, null, null, 15).Count, "Pylon echo -> 0 packs");
+
+            // RTN != "00" -> 0 packs
+            FakeLoopbackTransport pylonRtnTransport = new FakeLoopbackTransport();
+            pylonRtnTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                string adrHex = Encoding.ASCII.GetString(tx, 3, 2);
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildPylonFrame("20" + adrHex + "46040000")) };
+            };
+            AssertEqual(0, engine.RunScan(pylonRtnTransport, pylonCodec, null, null, null, 15).Count, "Pylon RTN!=00 -> 0 packs");
+
+            // Slow/late packet from 0x02 arriving during 0x03 probe -> 0 ghost ID
+            byte[] probe02Tx = pylonCodec.BuildPollRequest(2, 0, PollProfile.Standard).FrameBytes;
+            byte[] late02Resp = InvokeSlaveQuery(pylonSlave, probe02Tx, model, 2);
+            FakeLoopbackTransport pylonLateTransport = new FakeLoopbackTransport();
+            pylonLateTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                string adrHex = Encoding.ASCII.GetString(tx, 3, 2);
+                if (adrHex == "03")
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, late02Resp) };
+                }
+                return null;
+            };
+            AssertEqual(0, engine.RunScan(pylonLateTransport, pylonCodec, null, null, null, 15).Count, "Pylon slow/late packet from 0x02 during 0x03 probe -> 0 ghost ID");
+
+            // Valid packs [2, 5] -> [2, 5]
+            FakeLoopbackTransport pylonValidTransport = new FakeLoopbackTransport();
+            pylonValidTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                string adrHex = Encoding.ASCII.GetString(tx, 3, 2);
+                if (adrHex != "02" && adrHex != "05") return null;
+                byte target = byte.Parse(adrHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                byte[] resp;
+                string info;
+                if (pylonSlave.TryProcessQuery(tx, tx.Length, model, false, target, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            List<byte> pylonFound = engine.RunScan(pylonValidTransport, pylonCodec, null, null, null, 15);
+            AssertEqual(2, pylonFound.Count, "Pylon valid packs count == 2");
+            AssertEqual((byte)2, pylonFound[0], "Pylon found ID 2");
+            AssertEqual((byte)5, pylonFound[1], "Pylon found ID 5");
+
+            // Cancel stops immediately
+            FakeLoopbackTransport pylonCancelTransport = new FakeLoopbackTransport();
+            int pylonProbes = 0;
+            pylonCancelTransport.ResponseHandler = delegate(byte[] tx) { pylonProbes++; return null; };
+            List<byte> pylonCancelled = engine.RunScan(pylonCancelTransport, pylonCodec, delegate() { return pylonProbes < 2; }, null, null, 15);
+            AssertEqual(0, pylonCancelled.Count, "Pylon cancelled scan -> 0 packs");
+            AssertTrue(pylonProbes <= 2, "Pylon cancel stopped immediately (probes=" + pylonProbes + ")");
+
+            // 2. JBD Smart Scanner
+            JbdMasterCodec jbdCodec = new JbdMasterCodec();
+            JbdBinaryHandler jbdSlave = new JbdBinaryHandler();
+
+            byte[] jbdIds = jbdCodec.GetScanAddressCandidates();
+            AssertEqual(1, jbdIds.Length, "JBD single candidate count == 1");
+            AssertEqual((byte)1, jbdIds[0], "JBD single candidate == 1");
+
+            // Echo -> 0 packs
+            FakeLoopbackTransport jbdEchoTransport = new FakeLoopbackTransport();
+            jbdEchoTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, (byte[])tx.Clone()) };
+            };
+            AssertEqual(0, engine.RunScan(jbdEchoTransport, jbdCodec, null, null, null, 15).Count, "JBD echo -> 0 packs");
+
+            // status=0x80 -> 0 packs
+            FakeLoopbackTransport jbdErrTransport = new FakeLoopbackTransport();
+            jbdErrTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, JbdChecksum.BuildResponse(0x03, 0x80, new byte[0])) };
+            };
+            AssertEqual(0, engine.RunScan(jbdErrTransport, jbdCodec, null, null, null, 15).Count, "JBD status=0x80 -> 0 packs");
+
+            // Wrong CMD response -> 0 packs
+            FakeLoopbackTransport jbdWrongCmdTransport = new FakeLoopbackTransport();
+            jbdWrongCmdTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, JbdChecksum.BuildResponse(0x04, 0x00, new byte[] { 0x0C, 0xE4 })) };
+            };
+            AssertEqual(0, engine.RunScan(jbdWrongCmdTransport, jbdCodec, null, null, null, 15).Count, "JBD wrong CMD response -> 0 packs");
+
+            // Valid 0x03 -> [1]
+            FakeLoopbackTransport jbdValidTransport = new FakeLoopbackTransport();
+            jbdValidTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (jbdSlave.TryProcessQuery(tx, tx.Length, model, false, 1, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            List<byte> jbdFound = engine.RunScan(jbdValidTransport, jbdCodec, null, null, null, 20);
+            AssertEqual(1, jbdFound.Count, "JBD valid 0x03 scan -> 1 pack");
+            AssertEqual((byte)1, jbdFound[0], "JBD valid 0x03 scan -> ID 1");
+
+            // Cancel stops immediately
+            FakeLoopbackTransport jbdCancelTransport = new FakeLoopbackTransport();
+            int jbdProbes = 0;
+            jbdCancelTransport.ResponseHandler = delegate(byte[] tx) { jbdProbes++; return null; };
+            List<byte> jbdCancelled = engine.RunScan(jbdCancelTransport, jbdCodec, delegate() { return false; }, null, null, 15);
+            AssertEqual(0, jbdCancelled.Count, "JBD cancelled scan -> 0 packs");
+            AssertEqual(0, jbdProbes, "JBD cancel stopped immediately before probe");
         }
     }
 }
