@@ -72,6 +72,10 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite5_NumericTextParse_InvariantAndPrecision", Suite5_NumericTextParse_InvariantAndPrecision);
             RunTest("Suite5_RestoreNormalOperation_And_ProtectionLimitInterlock", Suite5_RestoreNormalOperation_And_ProtectionLimitInterlock);
             RunTest("Suite5_SlaveSnapshot_ModeIsolation_And_CellDeltaAuto", Suite5_SlaveSnapshot_ModeIsolation_And_CellDeltaAuto);
+            RunTest("Suite5_ProtocolDissector_AntiHijack_And_ContextInjection", Suite5_ProtocolDissector_AntiHijack_And_ContextInjection);
+            RunTest("Suite5_ProtocolDissector_Modbus10_And_BitfieldExpansions", Suite5_ProtocolDissector_Modbus10_And_BitfieldExpansions);
+            RunTest("Suite5_ProtocolDissector_PylontechV36_FullInfo_And_Rtn", Suite5_ProtocolDissector_PylontechV36_FullInfo_And_Rtn);
+            RunTest("Suite5_ProtocolDissector_JbdV12_Fixes_And_Payloads", Suite5_ProtocolDissector_JbdV12_Fixes_And_Payloads);
 
             Console.WriteLine("--------------------------------------------------");
             Console.WriteLine("Summary: {0} passed, {1} failed", _passed, _failed);
@@ -4076,6 +4080,666 @@ namespace BMS_Protocol_Simulator
             List<byte> jbdCancelled = engine.RunScan(jbdCancelTransport, jbdCodec, delegate() { return false; }, null, null, 15);
             AssertEqual(0, jbdCancelled.Count, "JBD cancelled scan -> 0 packs");
             AssertEqual(0, jbdProbes, "JBD cancel stopped immediately before probe");
+        }
+
+        private static void AssertContains(string text, string expected, string msg)
+        {
+            if (text == null || text.IndexOf(expected, StringComparison.Ordinal) < 0)
+                throw new Exception(string.Format("AssertContains failed ({0}): missing '{1}'", msg, expected));
+        }
+
+        private static void AssertNotContains(string text, string unexpected, string msg)
+        {
+            if (text != null && text.IndexOf(unexpected, StringComparison.Ordinal) >= 0)
+                throw new Exception(string.Format("AssertNotContains failed ({0}): unexpected '{1}'", msg, unexpected));
+        }
+
+        private static string BytesToSpacedHex(byte[] data)
+        {
+            return BitConverter.ToString(data).Replace("-", " ");
+        }
+
+        private static void Suite5_ProtocolDissector_AntiHijack_And_ContextInjection()
+        {
+            // 1. Growatt 8B read (01 03 00 01 00 23 CRC) is NEVER hijacked by Voltronic
+            byte[] grwRead = BuildModbusRead(1, 0x03, 0x0001, 0x0023);
+            string grwFromVoltronicLog = ProtocolDissector.DissectLogLine("TX: " + BytesToSpacedHex(grwRead), "VOLTRONIC (Modbus 4B)");
+            AssertContains(grwFromVoltronicLog, "GROWATT", "Growatt 0x0001+35 log under VOLTRONIC must identify as GROWATT");
+            AssertNotContains(grwFromVoltronicLog, "VOLTRONIC", "Growatt 0x0001+35 must not be hijacked by VOLTRONIC");
+            AssertContains(grwFromVoltronicLog, "0x0001", "Growatt 0x0001+35 shows 0x0001");
+            AssertContains(grwFromVoltronicLog, "35 个寄存器", "Growatt 0x0001+35 shows 35 registers");
+
+            string grwRaw = ProtocolDissector.DissectFrame(grwRead, null);
+            AssertContains(grwRaw, "GROWATT", "Growatt 0x0001+35 raw frame identifies as GROWATT");
+            AssertNotContains(grwRaw, "VOLTRONIC", "Growatt 0x0001+35 raw frame never hijacked by VOLTRONIC");
+
+            // 2. CVTE 0x0011 read (01 03 00 11 00 0F CRC) is NEVER hijacked by Voltronic
+            byte[] cvteRead = BuildModbusRead(1, 0x03, 0x0011, 0x000F);
+            string cvteEmptyCtx = ProtocolDissector.DissectLogLine("TX: " + BytesToSpacedHex(cvteRead), "");
+            AssertContains(cvteEmptyCtx, "CVTE", "CVTE 0x0011+15 identifies as CVTE");
+            AssertNotContains(cvteEmptyCtx, "VOLTRONIC", "CVTE 0x0011+15 never hijacked by VOLTRONIC");
+            AssertContains(cvteEmptyCtx, "0x0011", "CVTE 0x0011+15 shows 0x0011");
+            AssertContains(cvteEmptyCtx, "15 个寄存器", "CVTE 0x0011+15 shows 15 registers");
+
+            string cvteUnderGrw = ProtocolDissector.DissectLogLine("TX: " + BytesToSpacedHex(cvteRead), "GROWATT (Modbus RTU)");
+            AssertContains(cvteUnderGrw, "CVTE", "CVTE 0x0011+15 under GROWATT still identifies as CVTE");
+            AssertNotContains(cvteUnderGrw, "VOLTRONIC", "CVTE 0x0011+15 under GROWATT never hijacked by VOLTRONIC");
+
+            // 3. Voltronic 1-reg 4B RX (0x0074 = 0x00C0 and 0xC000) via DissectCaptureRecord and DissectLogLine
+            byte[] rx00C0 = BuildVoltronicReadResponse(1, new ushort[] { 0x00C0 });
+            byte[] rxC000 = BuildVoltronicReadResponse(1, new ushort[] { 0xC000 });
+
+            CaptureRecord rec00C0 = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "VOLTRONIC (Modbus 4B)",
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0074,
+                RequestRegisterCount = 1,
+                RawBytes = rx00C0
+            };
+            string rep00C0 = ProtocolDissector.DissectCaptureRecord(rec00C0);
+            AssertContains(rep00C0, "Voltronic 双字节长度头", "Voltronic 1-reg 0x00C0 CaptureRecord header");
+            AssertContains(rep00C0, "共 1 个 16-bit 寄存器字", "Voltronic 1-reg 0x00C0 register count");
+            AssertContains(rep00C0, "0x0074", "Voltronic 1-reg 0x00C0 addr 0x0074");
+            AssertContains(rep00C0, "0x00C0", "Voltronic 1-reg 0x00C0 raw value");
+            AssertContains(rep00C0, "充放状态字: 0xC0", "Voltronic 1-reg 0x00C0 semantic");
+            AssertContains(rep00C0, "放使能(Bit6)", "Voltronic 1-reg 0x00C0 Bit6");
+            AssertContains(rep00C0, "充使能(Bit7)", "Voltronic 1-reg 0x00C0 Bit7");
+
+            CaptureRecord recC000 = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "VOLTRONIC (Modbus 4B)",
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0074,
+                RequestRegisterCount = 1,
+                RawBytes = rxC000
+            };
+            string repC000 = ProtocolDissector.DissectCaptureRecord(recC000);
+            AssertContains(repC000, "Voltronic 双字节长度头", "Voltronic 1-reg 0xC000 CaptureRecord header");
+            AssertContains(repC000, "0x0074", "Voltronic 1-reg 0xC000 addr 0x0074");
+            AssertContains(repC000, "0xC000", "Voltronic 1-reg 0xC000 raw value");
+            AssertContains(repC000, "充放状态字: [高位偏移] 0xC0", "Voltronic 1-reg 0xC000 HighByteShifted tag");
+            AssertContains(repC000, "放使能(Bit6)", "Voltronic 1-reg 0xC000 Bit6");
+            AssertContains(repC000, "充使能(Bit7)", "Voltronic 1-reg 0xC000 Bit7");
+
+            string log00C0 = "RX: " + BytesToSpacedHex(rx00C0) + " [VOLTRONIC 0x0074 应答]";
+            string repLog00C0 = ProtocolDissector.DissectLogLine(log00C0, "VOLTRONIC (Modbus 4B)");
+            AssertContains(repLog00C0, "Voltronic 双字节长度头", "Voltronic 1-reg 0x00C0 DissectLogLine header");
+            AssertContains(repLog00C0, "0x0074", "Voltronic 1-reg 0x00C0 DissectLogLine addr");
+            AssertContains(repLog00C0, "充放状态字: 0xC0", "Voltronic 1-reg 0x00C0 DissectLogLine semantic");
+            AssertContains(repLog00C0, "放使能(Bit6)", "Voltronic 1-reg 0x00C0 DissectLogLine Bit6");
+            AssertContains(repLog00C0, "充使能(Bit7)", "Voltronic 1-reg 0x00C0 DissectLogLine Bit7");
+
+            string logC000 = "RX: " + BytesToSpacedHex(rxC000) + " [VOLTRONIC 0x0074 应答]";
+            string repLogC000 = ProtocolDissector.DissectLogLine(logC000, "VOLTRONIC (Modbus 4B)");
+            AssertContains(repLogC000, "Voltronic 双字节长度头", "Voltronic 1-reg 0xC000 DissectLogLine header");
+            AssertContains(repLogC000, "[高位偏移] 0xC0", "Voltronic 1-reg 0xC000 DissectLogLine HighByteShifted");
+            AssertContains(repLogC000, "放使能(Bit6)", "Voltronic 1-reg 0xC000 DissectLogLine Bit6");
+            AssertContains(repLogC000, "充使能(Bit7)", "Voltronic 1-reg 0xC000 DissectLogLine Bit7");
+
+            string logNoAddr = ProtocolDissector.DissectLogLine("RX: " + BytesToSpacedHex(rx00C0), "VOLTRONIC (Modbus 4B)");
+            AssertContains(logNoAddr, "Voltronic 双字节长度头", "Voltronic 1-reg RX without addr still uses 4B header");
+            AssertNotContains(logNoAddr, "读取数量", "Voltronic 1-reg RX must not be misread as 0x03 request");
+
+            // 4. Voltronic 10-reg 0x0026 temperature block via DissectCaptureRecord maps to 0x0026..0x002F (NOT 0x0060)
+            ushort[] tempRegs = new ushort[] { 2982, 2992, 3002, 3012, 3022, 3032, 3042, 3052, 3062, 3072 };
+            byte[] rx0026 = BuildVoltronicReadResponse(1, tempRegs);
+            CaptureRecord rec0026 = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "VOLTRONIC (Modbus 4B)",
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0026,
+                RequestRegisterCount = 10,
+                RawBytes = rx0026
+            };
+            string rep0026 = ProtocolDissector.DissectCaptureRecord(rec0026);
+            AssertContains(rep0026, "0x0026", "Voltronic 10-reg 0x0026 start addr");
+            AssertContains(rep0026, "0x002F", "Voltronic 10-reg 0x002F end addr");
+            AssertContains(rep0026, "温度 #1:", "Voltronic 10-reg Temp #1");
+            AssertContains(rep0026, "温度 #10:", "Voltronic 10-reg Temp #10");
+            AssertNotContains(rep0026, "0x0060", "Voltronic 0x0026 must not map to 0x0060");
+            AssertNotContains(rep0026, "总压OV", "Voltronic 0x0026 must not decode alarm matrix");
+            AssertNotContains(rep0026, "系统故障", "Voltronic 0x0026 must not decode system fault");
+
+            CaptureRecord rec0026TxCtx = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "VOLTRONIC (Modbus 4B)",
+                TxContextBytes = BuildModbusRead(1, 0x03, 0x0026, 10),
+                RawBytes = rx0026
+            };
+            string rep0026TxCtx = ProtocolDissector.DissectCaptureRecord(rec0026TxCtx);
+            AssertContains(rep0026TxCtx, "0x0026", "Voltronic TxContextBytes injects 0x0026");
+            AssertContains(rep0026TxCtx, "温度 #10:", "Voltronic TxContextBytes decodes Temp #10");
+            AssertNotContains(rep0026TxCtx, "0x0060", "Voltronic TxContextBytes prevents 0x0060 collision");
+
+            // 5. RxTimeout CaptureRecord with empty/null RawBytes handles gracefully and prints timing/error info
+            TransactionTiming timeoutTiming = new TransactionTiming
+            {
+                TxWireMs = 8.33,
+                RttTotalMs = 150.25,
+                TFirstRawMs = 150.25,
+                TTurnaroundEstMs = 0.0,
+                TFrameMs = 0.0,
+                HasResponse = false
+            };
+            CaptureRecord timeoutNull = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxTimeout,
+                ProtocolName = "CVTE (Modbus RTU)",
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0020,
+                RequestRegisterCount = 12,
+                TxContextBytes = BuildModbusRead(1, 0x03, 0x0020, 12),
+                RawBytes = null,
+                Timing = timeoutTiming,
+                Summary = "RX 超时",
+                ErrorReason = "从机超时未应答 (150ms)"
+            };
+            string repTimeoutNull = ProtocolDissector.DissectCaptureRecord(timeoutNull);
+            AssertContains(repTimeoutNull, "RxTimeout", "RxTimeout null shows kind");
+            AssertContains(repTimeoutNull, "0 Bytes", "RxTimeout null shows 0 Bytes");
+            AssertContains(repTimeoutNull, "RTT=150.25ms", "RxTimeout null shows timing");
+            AssertContains(repTimeoutNull, "从机超时未应答 (150ms)", "RxTimeout null shows error reason");
+            AssertContains(repTimeoutNull, "关联请求", "RxTimeout null shows TxContextBytes");
+            AssertContains(repTimeoutNull, "无可解析的原始字节流", "RxTimeout null shows empty notice");
+
+            timeoutNull.RawBytes = new byte[0];
+            string repTimeoutEmpty = ProtocolDissector.DissectCaptureRecord(timeoutNull);
+            AssertContains(repTimeoutEmpty, "RxTimeout", "RxTimeout empty shows kind");
+            AssertContains(repTimeoutEmpty, "RTT=150.25ms", "RxTimeout empty shows timing");
+            AssertContains(repTimeoutEmpty, "从机超时未应答 (150ms)", "RxTimeout empty shows error reason");
+            AssertContains(ProtocolDissector.DissectCaptureRecord(null), "未选中有效抓包记录", "Null CaptureRecord handled");
+
+            // 6. FrameAnatomyInspector delegates match ProtocolDissector
+            AssertEqual(repLog00C0, FrameAnatomyInspector.DissectLogLine(log00C0, "VOLTRONIC (Modbus 4B)"), "FrameAnatomyInspector.DissectLogLine matches ProtocolDissector");
+            string widthSample = "温度#1: 25.0 °C ✓✕•";
+            AssertEqual(ProtocolDissector.GetDisplayWidth(widthSample), FrameAnatomyInspector.GetDisplayWidth(widthSample), "FrameAnatomyInspector.GetDisplayWidth matches ProtocolDissector");
+            AssertEqual(2, FrameAnatomyInspector.GetCharDisplayWidth('温'), "CJK char width == 2");
+            AssertEqual(1, FrameAnatomyInspector.GetCharDisplayWidth('A'), "ASCII char width == 1");
+        }
+
+        private static void Suite5_ProtocolDissector_Modbus10_And_BitfieldExpansions()
+        {
+            // 1. Growatt 0x10 handshake request (11B) & ACK (8B showing written register count, NOT 写入数值)
+            byte[] grwReq = BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 });
+            AssertEqual(11, grwReq.Length, "Growatt 0x10 handshake request is 11B");
+            string repGrwReq = ProtocolDissector.DissectFrame(grwReq, new DissectContext { IsTx = true });
+            AssertContains(repGrwReq, "GROWATT", "Growatt 0x10 request identifies as GROWATT");
+            AssertContains(repGrwReq, "0x10 (写多个寄存器请求)", "Growatt 0x10 request function");
+            AssertContains(repGrwReq, "0x0013", "Growatt 0x10 request address");
+            AssertContains(repGrwReq, "写入数量: 1 寄存器 (2 Bytes)", "Growatt 0x10 request count");
+            AssertContains(repGrwReq, "系统状态字: 0x0000 (模式:软起)", "Growatt 0x10 request semantic");
+
+            GrowattModbusHandler grwSlave = new GrowattModbusHandler();
+            byte[] grwAck = InvokeSlaveQuery(grwSlave, grwReq, new BmsDataModel(), 1);
+            AssertEqual(8, grwAck.Length, "Growatt 0x10 ACK is 8B");
+            string repGrwAck = ProtocolDissector.DissectFrame(grwAck, new DissectContext { ProtocolName = "GROWATT (Modbus RTU)", IsTx = false });
+            AssertContains(repGrwAck, "0x10 (写多个寄存器 ACK)", "Growatt 0x10 ACK function");
+            AssertContains(repGrwAck, "0x0013", "Growatt 0x10 ACK address");
+            AssertContains(repGrwAck, "写入数量 (Reg Cnt ) : 1 个寄存器 (2 Bytes)", "Growatt 0x10 ACK shows written register count");
+            AssertNotContains(repGrwAck, "写入数值", "Growatt 0x10 ACK must NOT show 写入数值");
+
+            // 2. CVTE 0x10 0x00C8 write request
+            byte[] cvteReq = BuildModbusWriteMultiple(1, 0x00C8, new ushort[] { 0x0001 });
+            string repCvteReq = ProtocolDissector.DissectFrame(cvteReq, null);
+            AssertContains(repCvteReq, "CVTE", "CVTE 0x10 0x00C8 identifies as CVTE");
+            AssertContains(repCvteReq, "0x10 (写多个寄存器请求)", "CVTE 0x10 0x00C8 function");
+            AssertContains(repCvteReq, "0x00C8", "CVTE 0x10 0x00C8 address");
+            AssertContains(repCvteReq, "切从机缓存/OTA控制: 0x0001", "CVTE 0x10 0x00C8 semantic");
+
+            // 3. Bitfield expansions: CVTE 0x0020, 0x0027, 0x0028 (H5: Bit6 is 保留, NOT 低电量)
+            string cvte0020 = ProtocolRegisterMaps.FormatModbusRegisterSemantic("CVTE", 0x03, 0x0020, 0x1066, (short)0x1066);
+            AssertEqual("运行状态字: 0x1066 (模式:充电|错误有效(Bit2)|放使能(Bit5)|充使能(Bit6)|强充(Bit12))", cvte0020, "CVTE 0x0020 bitfield");
+
+            string cvte0027 = ProtocolRegisterMaps.FormatModbusRegisterSemantic("CVTE", 0x03, 0x0027, 0x01C1, (short)0x01C1);
+            AssertEqual("故障保护字: 0x01C1 (过压(Bit0)|系统故障(压差)(Bit6)|系统故障(Bit7)|软起失败(Bit8))", cvte0027, "CVTE 0x0027 bitfield");
+
+            string cvte0028Mix = ProtocolRegisterMaps.FormatModbusRegisterSemantic("CVTE", 0x03, 0x0028, 0x0041, (short)0x0041);
+            AssertEqual("警告状态字: 0x0041 (过压(Bit0)|保留(Bit6))", cvte0028Mix, "CVTE 0x0028 Bit0+Bit6");
+            AssertNotContains(cvte0028Mix, "低电量", "CVTE H5: 0x0028 Bit6 must not be 低电量");
+
+            string cvte0028Bit6 = ProtocolRegisterMaps.FormatModbusRegisterSemantic("CVTE", 0x03, 0x0028, 0x0040, (short)0x0040);
+            AssertEqual("警告状态字: 0x0040 (保留(Bit6))", cvte0028Bit6, "CVTE H5: 0x0028 Bit6 is 保留");
+            AssertNotContains(cvte0028Bit6, "低电量", "CVTE H5: 0x0040 must not contain 低电量");
+
+            // 4. Growatt 0x0013, 0x0014, 0x0022 (chemistry LFP/NCM/LTO)
+            string grw0013 = ProtocolRegisterMaps.FormatModbusRegisterSemantic("GROWATT", 0x03, 0x0013, 0x006A, (short)0x006A);
+            AssertEqual("系统状态字: 0x006A (模式:充电|均衡(Bit3)|放使能(Bit5)|充使能(Bit6))", grw0013, "Growatt 0x0013 bitfield");
+
+            string grw0014 = ProtocolRegisterMaps.FormatModbusRegisterSemantic("GROWATT", 0x03, 0x0014, 0x0403, (short)0x0403);
+            AssertEqual("故障保护字: 0x0403 (过流(Bit0)|短路(Bit1)|压差过大(Bit10))", grw0014, "Growatt 0x0014 bitfield");
+
+            string grw0022Lfp = ProtocolRegisterMaps.FormatModbusRegisterSemantic("GROWATT", 0x03, 0x0022, 0x0001, (short)0x0001);
+            AssertEqual("警告字[LFP]: 0x0001 (单体OV(Bit0))", grw0022Lfp, "Growatt 0x0022 LFP");
+
+            string grw0022Ncm = ProtocolRegisterMaps.FormatModbusRegisterSemantic("GROWATT", 0x03, 0x0022, 0x6000, (short)0x6000);
+            AssertEqual("警告字[NCM]: 0x2000 (低电量(Bit13))", grw0022Ncm, "Growatt 0x0022 NCM");
+
+            string grw0022Lto = ProtocolRegisterMaps.FormatModbusRegisterSemantic("GROWATT", 0x03, 0x0022, 0x8000, unchecked((short)0x8000));
+            AssertEqual("警告字[LTO]: 0x0000 (无告警)", grw0022Lto, "Growatt 0x0022 LTO");
+
+            // 5. Voltronic 0x0060..0x0069 (including 0x00F0 system fault) and 0x0074 (including 0xC000)
+            AssertEqual("总压OV: 系统故障 (0xF0)", ProtocolRegisterMaps.FormatModbusRegisterSemantic("VOLTRONIC", 0x03, 0x0060, 0x00F0, 0x00F0), "Voltronic 0x0060 0xF0");
+            AssertEqual("总压UV: 欠压/低温 (0x01)", ProtocolRegisterMaps.FormatModbusRegisterSemantic("VOLTRONIC", 0x03, 0x0061, 0x0001, 0x0001), "Voltronic 0x0061 0x01");
+            AssertEqual("单体OV: 过压/过流/高温 (0x02)", ProtocolRegisterMaps.FormatModbusRegisterSemantic("VOLTRONIC", 0x03, 0x0062, 0x0002, 0x0002), "Voltronic 0x0062 0x02");
+            AssertEqual("MOS温: 正常 (0x00)", ProtocolRegisterMaps.FormatModbusRegisterSemantic("VOLTRONIC", 0x03, 0x0069, 0x0000, 0x0000), "Voltronic 0x0069 0x00");
+
+            byte[] volt60Resp = BuildVoltronicReadResponse(1, new ushort[] { 0x00F0, 0x0001, 0x0002, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000 });
+            string repVolt60 = ProtocolDissector.DissectCaptureRecord(new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "VOLTRONIC (Modbus 4B)",
+                RequestFunctionCode = 0x03,
+                RequestStartAddress = 0x0060,
+                RequestRegisterCount = 10,
+                RawBytes = volt60Resp
+            });
+            AssertContains(repVolt60, "总压OV: 系统故障 (0xF0)", "Voltronic 0x0060..0x0069 frame 0xF0");
+            AssertContains(repVolt60, "MOS温: 正常 (0x00)", "Voltronic 0x0060..0x0069 frame 0x0069");
+
+            AssertEqual("充放状态字: 0xC0 (放使能(Bit6)|充使能(Bit7))", ProtocolRegisterMaps.FormatVoltronic0074Bits(0x00C0), "Voltronic 0x0074 0x00C0");
+            AssertEqual("充放状态字: [高位偏移] 0xC0 (放使能(Bit6)|充使能(Bit7))", ProtocolRegisterMaps.FormatVoltronic0074Bits(0xC000), "Voltronic 0x0074 0xC000");
+            AssertEqual("充放状态字: 0x28 (满充请求(Bit3)|强充(Bit5))", ProtocolRegisterMaps.FormatVoltronic0074Bits(0x0028), "Voltronic 0x0074 0x0028");
+
+            // 6. Shengyang 0x1005..0x1007, 0xFFFF unsigned invalid vs signed collision warning, and 0x11 dynamic '*' product info
+            AssertEqual("告警字: 0x0801 (单体OV(Bit0)|低SOC(Bit11))",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1005, 0x0801, 0x0801), "SY 0x1005");
+            AssertEqual("保护字: 0x0011 (单体OV(Bit0)|短路(Bit4))",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1006, 0x0011, 0x0011), "SY 0x1006");
+            AssertEqual("故障状态字: 0x1F03 (系统故障(Bit0)|温感故障(Bit1)|充电中(Bit8)|放电中(Bit9)|充MOS开(Bit10)|放MOS开(Bit11)|充电限流开(Bit12))",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1007, 0x1F03, 0x1F03), "SY 0x1007");
+
+            AssertEqual("电池总电压: 无效值 (0xFFFF)",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1000, 0xFFFF, -1), "SY 0x1000 0xFFFF unsigned invalid");
+            AssertEqual("充放电电流: -0.01 A [警告: 0xFFFF无效哨兵碰撞]",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1001, 0xFFFF, -1), "SY 0x1001 0xFFFF signed collision");
+            AssertEqual("电芯平均温度: -0.1 °C [警告: 0xFFFF无效哨兵碰撞]",
+                ProtocolRegisterMaps.FormatModbusRegisterSemantic("SHENGYANG", 0x04, 0x1003, 0xFFFF, -1), "SY 0x1003 0xFFFF signed collision");
+
+            byte[] sy11Req = new byte[] { 0x01, 0x11, 0xC0, 0x2C };
+            string repSy11Req = ProtocolDissector.DissectFrame(sy11Req, new DissectContext { IsTx = true });
+            AssertContains(repSy11Req, "SHENGYANG", "SY 0x11 req protocol");
+            AssertContains(repSy11Req, "0x11 (读设备/产品信息)", "SY 0x11 req description");
+
+            byte[] dynPayload = new byte[34];
+            byte[] modelBytes = Encoding.ASCII.GetBytes("SY-LFP");
+            Array.Copy(modelBytes, 0, dynPayload, 0, 6);
+            dynPayload[6] = 0x2A;
+            dynPayload[7] = 0x02;
+            dynPayload[8] = 0x2A;
+            dynPayload[9] = 0x2A;
+            dynPayload[10] = 0x01;
+            dynPayload[11] = 0x05;
+            dynPayload[12] = 0x2A;
+            byte[] snBytes = Encoding.ASCII.GetBytes("SN20BYTES_1234567890");
+            Array.Copy(snBytes, 0, dynPayload, 13, 20);
+            dynPayload[33] = 0x2A;
+            byte[] dynBody = new byte[3 + dynPayload.Length];
+            dynBody[0] = 1;
+            dynBody[1] = 0x11;
+            dynBody[2] = (byte)dynPayload.Length;
+            Array.Copy(dynPayload, 0, dynBody, 3, dynPayload.Length);
+            byte[] dynFrame = BuildModbusArbitrary(dynBody);
+
+            string repSy11Resp = ProtocolDissector.DissectFrame(dynFrame, new DissectContext { IsTx = false });
+            AssertContains(repSy11Resp, "SHENGYANG", "SY 0x11 dyn resp protocol");
+            AssertContains(repSy11Resp, "0x11 (读产品信息应答", "SY 0x11 dyn resp header");
+            AssertContains(repSy11Resp, "SY-LFP", "SY 0x11 dyn resp model");
+            AssertContains(repSy11Resp, "V2.2A", "SY 0x11 dyn resp SW with embedded 0x2A");
+            AssertContains(repSy11Resp, "V1.05", "SY 0x11 dyn resp HW");
+            AssertContains(repSy11Resp, "SN20BYTES_1234567890", "SY 0x11 dyn resp SN");
+        }
+
+        private static string DissectPylonSlaveExchange(PylontechAsciiHandler slave, BmsDataModel model, string reqBody, byte cid2)
+        {
+            byte[] tx = BuildPylonFrame(reqBody);
+            byte[] rx = InvokeSlaveQuery(slave, tx, model, 2);
+            CaptureRecord rec = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "PYLONTECH (RS485 ASCII)",
+                RequestFunctionCode = cid2,
+                TxContextBytes = tx,
+                RawBytes = rx
+            };
+            return ProtocolDissector.DissectCaptureRecord(rec);
+        }
+
+        private static void Suite5_ProtocolDissector_PylontechV36_FullInfo_And_Rtn()
+        {
+            PylontechAsciiHandler slave = new PylontechAsciiHandler();
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 53.12;
+            model.Current = 25.00;
+            model.Temperature = 27.5;
+            model.SOC = 85.0;
+            model.SOH = 98.0;
+            model.RemainingCapacity = 51.8;
+            model.FullCapacity = 74.0;
+            model.MaxChargeCurrent = 60.0;
+            model.MaxDischargeCurrent = 80.0;
+            model.CVVoltage = 56.40;
+            model.CutoffVoltage = 42.50;
+            model.CycleCount = 123;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 40;
+            model.StatusChargeEnable = true;
+            model.StatusDischargeEnable = true;
+            model.StatusForceCharge = true;
+            model.StatusFullCharge = true;
+
+            // 1. LCHKSUM / LENID pass & fail detection
+            string rep61Pass = DissectPylonSlaveExchange(slave, model, "200246610000", 0x61);
+            AssertContains(rep61Pass, "[CHKSUM校验] : ✓ 校验通过 (PASS)", "Pylon 61H CHKSUM PASS");
+            AssertContains(rep61Pass, "[LCHKSUM校验]: ✓ 长度校验通过 (PASS)", "Pylon 61H LCHKSUM PASS");
+
+            byte[] badLchk = BuildPylonFrame("200246001000");
+            string repBadLchk = ProtocolDissector.DissectFrame(badLchk, new DissectContext { IsTx = false });
+            AssertContains(repBadLchk, "[CHKSUM校验] : ✓ 校验通过 (PASS)", "Bad LCHKSUM outer CHKSUM PASS");
+            AssertContains(repBadLchk, "[LCHKSUM校验]: ✕ 长度校验失败 (FAIL)", "Bad LCHKSUM FAIL");
+
+            byte[] lenMismatch = BuildPylonFrame("20024661E002");
+            string repLenMismatch = ProtocolDissector.DissectFrame(lenMismatch, new DissectContext { IsTx = false });
+            AssertContains(repLenMismatch, "[LCHKSUM校验]: ✕ 长度校验失败 (FAIL)", "LENID mismatch FAIL");
+
+            byte[] valid61 = InvokeSlaveQuery(slave, BuildPylonFrame("200246610000"), model, 2);
+            byte[] badChk = (byte[])valid61.Clone();
+            badChk[badChk.Length - 2] = (byte)(badChk[badChk.Length - 2] == '0' ? '1' : '0');
+            string repBadChk = ProtocolDissector.DissectFrame(badChk, new DissectContext { IsTx = false });
+            AssertContains(repBadChk, "[CHKSUM校验] : ✕ 校验错误 (FAIL)", "Bad outer CHKSUM FAIL");
+
+            // 2. CID2 descriptions for 4FH, 51H, 93H, 96H (and 60H-64H, 42H, 44H, 47H, 92H)
+            string[] allCid2 = new string[] { "4F", "51", "93", "96", "60", "61", "62", "63", "64", "42", "44", "47", "92" };
+            for (int i = 0; i < allCid2.Length; i++)
+            {
+                AssertTrue(ProtocolRegisterMaps.IsKnownPylonCid2(allCid2[i]), "IsKnownPylonCid2(" + allCid2[i] + ")");
+                string desc = ProtocolRegisterMaps.GetPylonCid2Description(allCid2[i]);
+                AssertContains(desc, "CID2=" + allCid2[i] + "H (", "GetPylonCid2Description(" + allCid2[i] + ")");
+            }
+            AssertContains(ProtocolDissector.DissectFrame(BuildPylonFrame("2002464F0000"), new DissectContext { IsTx = true }), "CID2=4FH (读通信协议版本号)", "4FH TX CID2");
+            AssertContains(ProtocolDissector.DissectFrame(BuildPylonFrame("200246510000"), new DissectContext { IsTx = true }), "CID2=51H (读电池厂商信息)", "51H TX CID2");
+            AssertContains(ProtocolDissector.DissectFrame(BuildPylonFrame("20024693E00202"), new DissectContext { IsTx = true }), "CID2=93H (读单包电池序列号)", "93H TX CID2");
+            AssertContains(ProtocolDissector.DissectFrame(BuildPylonFrame("20024696E00202"), new DissectContext { IsTx = true }), "CID2=96H (读单包固件版本号)", "96H TX CID2");
+
+            // 3. RTN error descriptions (01, 02, 03, 04, 05, 06, 90, 91)
+            string[] rtns = new string[] { "01", "02", "03", "04", "05", "06", "90", "91" };
+            string[] rtnKeywords = new string[] { "VER版本错", "CHKSUM校验错", "LCHKSUM长度校验错", "CID2无效", "命令格式错", "数据无效", "ADR地址错", "内部通信错" };
+            for (int i = 0; i < rtns.Length; i++)
+            {
+                string rtnDesc = ProtocolRegisterMaps.GetPylonRtnDescription(rtns[i]);
+                AssertContains(rtnDesc, "RTN=" + rtns[i] + "H", "RTN=" + rtns[i] + " code");
+                AssertContains(rtnDesc, rtnKeywords[i], "RTN=" + rtns[i] + " keyword");
+
+                byte[] errFrame = BuildPylonFrame("200246" + rtns[i] + "0000");
+                string errRep = ProtocolDissector.DissectCaptureRecord(new CaptureRecord
+                {
+                    IsTx = false,
+                    Kind = CaptureRecordKind.RxException,
+                    ProtocolName = "PYLONTECH (RS485 ASCII)",
+                    RequestFunctionCode = 0x61,
+                    RawBytes = errFrame
+                });
+                AssertContains(errRep, "RTN=" + rtns[i] + "H (" + rtnKeywords[i] + ")", "DissectCaptureRecord RTN=" + rtns[i]);
+            }
+
+            // 4. Full INFO expansion via DissectCaptureRecord for all 13 commands
+            // 60H
+            string rep60 = DissectPylonSlaveExchange(slave, model, "200246600000", 0x60);
+            AssertContains(rep60, "PYLON 60H 载荷解析", "60H table");
+            AssertContains(rep60, "Force_L / Pylon", "60H model/mfg");
+            AssertContains(rep60, "PYLON20260817001", "60H barcode");
+
+            // 61H (0.01A H1 positive & negative)
+            AssertContains(rep61Pass, "PYLON 61H 载荷解析", "61H table");
+            AssertContains(rep61Pass, "系统总电流(H1)", "61H H1 label");
+            AssertContains(rep61Pass, "25.00 A (0.01A精度, 原始=2500)", "61H +25.00A H1");
+
+            BmsDataModel negModel = new BmsDataModel { Voltage = 52.00, Current = -25.00, Temperature = 25.0, SOC = 60.0, SOH = 95.0 };
+            string rep61Neg = DissectPylonSlaveExchange(slave, negModel, "200246610000", 0x61);
+            AssertContains(rep61Neg, "-25.00 A (0.01A精度, 原始=-2500)", "61H -25.00A H1");
+
+            // 62H (Alarm2 Bit7 = 单芯温差一致性 H2)
+            byte[] rx62Golden = BuildPylonFrame("20024600800800900008");
+            string rep62 = ProtocolDissector.DissectCaptureRecord(new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "PYLONTECH (RS485 ASCII)",
+                RequestFunctionCode = 0x62,
+                RawBytes = rx62Golden
+            });
+            AssertContains(rep62, "PYLON 62H 载荷解析", "62H table");
+            AssertContains(rep62, "内部通信错(Bit4)", "62H Alarm2 Bit4");
+            AssertContains(rep62, "单芯温差一致性(Bit7)", "62H H2 Alarm2 Bit7");
+            AssertContains(rep62, "系统故障(Bit3)", "62H Protect2 Bit3");
+            AssertEqual("0x90 (内部通信错(Bit4)|单芯温差一致性(Bit7))", ProtocolRegisterMaps.FormatPylon62Alarm2(0x90), "62H FormatPylon62Alarm2(0x90)");
+
+            // 63H
+            string rep63 = DissectPylonSlaveExchange(slave, model, "200246630000", 0x63);
+            AssertContains(rep63, "PYLON 63H 载荷解析", "63H table");
+            AssertContains(rep63, "充=60.0A 放=80.0A", "63H limits");
+            AssertContains(rep63, "满充(Bit4)|强充(Bit5)|放使能(Bit6)|充使能(Bit7)", "63H status");
+
+            // 42H (standard 16-bit UserDef=0x02 and UserDef=0x04 24-bit >65.535Ah)
+            string rep42Ext = DissectPylonSlaveExchange(slave, model, "20024642E00202", 0x42);
+            AssertContains(rep42Ext, "PYLON 42H 载荷解析", "42H ext table");
+            AssertContains(rep42Ext, "电芯电压 (16串)", "42H 16S cells");
+            AssertContains(rep42Ext, "UserDef=0x04", "42H UserDef=0x04");
+            AssertContains(rep42Ext, "24b扩展容量(剩/满)", "42H 24-bit ext cap row");
+            AssertContains(rep42Ext, "51.800 Ah / 74.000 Ah", "42H 24-bit ext cap values");
+
+            BmsDataModel smallCapModel = new BmsDataModel { RemainingCapacity = 30.5, FullCapacity = 50.0, CellCount = 16 };
+            string rep42Std = DissectPylonSlaveExchange(slave, smallCapModel, "20024642E00202", 0x42);
+            AssertContains(rep42Std, "16b容量(剩/满)", "42H 16-bit std cap row");
+            AssertContains(rep42Std, "30.500 Ah / 50.000 Ah", "42H 16-bit std cap values");
+
+            // 44H (Status1..3)
+            BmsDataModel st44Model = new BmsDataModel { Current = 15.0, ProtOverVolt = true, WarnOverCurrent = true, CellCount = 16 };
+            string rep44 = DissectPylonSlaveExchange(slave, st44Model, "20024644E00202", 0x44);
+            AssertContains(rep44, "PYLON 44H 载荷解析", "44H table");
+            AssertContains(rep44, "Status1 (保护字)", "44H Status1 row");
+            AssertContains(rep44, "过压保护(Bit0)", "44H Status1 OverVolt");
+            AssertContains(rep44, "Status2 (使能字)", "44H Status2 row");
+            AssertContains(rep44, "放使能(Bit2)|有效标志(Bit3)", "44H Status2 flags");
+            AssertContains(rep44, "Status3 (充放态)", "44H Status3 row");
+            AssertContains(rep44, "充电中(Bit7)", "44H Status3 charging");
+
+            // 47H
+            string rep47 = DissectPylonSlaveExchange(slave, model, "200246470000", 0x47);
+            AssertContains(rep47, "PYLON 47H 载荷解析", "47H table");
+            AssertContains(rep47, "单体过压门限(mV)", "47H item 1");
+            AssertContains(rep47, "最大放电电流(A)", "47H item 12");
+            AssertContains(rep47, "-80.0 A", "47H item 12 signed value");
+
+            // 51H
+            string rep51 = DissectPylonSlaveExchange(slave, model, "200246510000", 0x51);
+            AssertContains(rep51, "PYLON 51H 载荷解析", "51H table");
+            AssertContains(rep51, "Force_L / V1.0", "51H model/fw");
+            AssertContains(rep51, "Pylon", "51H manufacturer");
+
+            // 92H (signed MaxDisI & Bit4/Bit3)
+            string rep92 = DissectPylonSlaveExchange(slave, model, "20024692E00202", 0x92);
+            AssertContains(rep92, "PYLON 92H 载荷解析", "92H table");
+            AssertContains(rep92, "放=-80.0 A (有符号)", "92H signed MaxDisI");
+            AssertContains(rep92, "满充(Bit3)|强充1(Bit5)|放使能(Bit6)|充使能(Bit7)", "92H Bit3 status");
+
+            string info92Bit4 = "02DC50A6040258FCE018";
+            int lchk92 = (~(((info92Bit4.Length >> 8) & 0x0F) + ((info92Bit4.Length >> 4) & 0x0F) + (info92Bit4.Length & 0x0F)) + 1) & 0x0F;
+            byte[] rx92Bit4 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk92, info92Bit4.Length, info92Bit4));
+            string rep92Bit4 = ProtocolDissector.DissectCaptureRecord(new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "PYLONTECH (RS485 ASCII)",
+                RequestFunctionCode = 0x92,
+                RawBytes = rx92Bit4
+            });
+            AssertContains(rep92Bit4, "满充(Bit3)|强充2(Bit4)", "92H Bit4+Bit3 status");
+
+            // 93H
+            string rep93 = DissectPylonSlaveExchange(slave, model, "20024693E00202", 0x93);
+            AssertContains(rep93, "PYLON 93H 载荷解析", "93H table");
+            AssertContains(rep93, "0x02 / PYLON20260817001", "93H serial");
+
+            // 96H
+            string rep96 = DissectPylonSlaveExchange(slave, model, "20024696E00202", 0x96);
+            AssertContains(rep96, "PYLON 96H 载荷解析", "96H table");
+            AssertContains(rep96, "0x02 / V1.0 / 000100", "96H firmware");
+
+            // 64H & 4FH (slave returns LENGTH=0000; verify frame dissection + BuildPylonInfoRows direct mapping)
+            string rep64 = DissectPylonSlaveExchange(slave, model, "200246640000", 0x64);
+            AssertContains(rep64, "RTN=00H (正常应答)", "64H response RTN=00");
+            AssertContains(rep64, "0x0000", "64H response LENGTH=0000");
+
+            string rep4F = DissectPylonSlaveExchange(slave, model, "0002464F0000", 0x4F);
+            AssertContains(rep4F, "协议版本号 (V20)", "4FH response VER=V20");
+            AssertContains(rep4F, "RTN=00H (正常应答)", "4FH response RTN=00");
+
+            List<string[]> rows64 = ProtocolRegisterMaps.BuildPylonInfoRows("64", "20", "");
+            AssertEqual(1, rows64.Count, "BuildPylonInfoRows 64H row count");
+            AssertEqual("关机控制应答", rows64[0][0], "BuildPylonInfoRows 64H key");
+            AssertEqual("OK", rows64[0][1], "BuildPylonInfoRows 64H val");
+
+            List<string[]> rows4F = ProtocolRegisterMaps.BuildPylonInfoRows("4F", "20", "");
+            AssertEqual(1, rows4F.Count, "BuildPylonInfoRows 4FH row count");
+            AssertEqual("协议版本", rows4F[0][0], "BuildPylonInfoRows 4FH key");
+            AssertEqual("V20", rows4F[0][1], "BuildPylonInfoRows 4FH val");
+        }
+
+        private static string DissectJbdSlaveExchange(JbdBinaryHandler slave, BmsDataModel model, byte rw, byte cmd, byte[] payload, byte[] callbackId, ushort startAddr, ushort regCnt)
+        {
+            byte[] tx = JbdChecksum.BuildRequest(rw, cmd, payload, callbackId);
+            byte[] rx = InvokeSlaveQuery(slave, tx, model, 1);
+            CaptureRecord rec = new CaptureRecord
+            {
+                IsTx = false,
+                Kind = CaptureRecordKind.RxValid,
+                ProtocolName = "JBD (RS485/UART V12)",
+                RequestFunctionCode = cmd,
+                RequestStartAddress = startAddr,
+                RequestRegisterCount = regCnt,
+                TxContextBytes = tx,
+                RawBytes = rx
+            };
+            return ProtocolDissector.DissectCaptureRecord(rec);
+        }
+
+        private static void Suite5_ProtocolDissector_JbdV12_Fixes_And_Payloads()
+        {
+            JbdBinaryHandler slave = new JbdBinaryHandler();
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 52.40;
+            model.Current = 15.0;
+            model.Temperature = 27.5;
+            model.SOC = 80.0;
+            model.RemainingCapacity = 45.0;
+            model.FullCapacity = 50.0;
+            model.MaxChargeCurrent = 60.0;
+            model.MaxDischargeCurrent = 80.0;
+            model.CVVoltage = 56.00;
+            model.CutoffVoltage = 42.00;
+            model.CycleCount = 88;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 64;
+            model.StatusChargeEnable = true;
+            model.StatusDischargeEnable = true;
+            model.StatusBalancing = true;
+            model.WarnSingleOverVolt = true;
+            model.WarnVoltDiff = true;
+
+            // 1. 0x06 (蓝牙密码配对), 0x07 (修改蓝牙密码), 0x84 (修改工厂密码失败)
+            string rep06Req = ProtocolDissector.DissectFrame(JbdChecksum.BuildRequest(0x5A, 0x06, new byte[] { 0x31, 0x32, 0x33, 0x34 }), new DissectContext { IsTx = true });
+            AssertContains(rep06Req, "0x06 (蓝牙密码配对)", "JBD 0x06 request description");
+
+            string rep07Req = ProtocolDissector.DissectFrame(JbdChecksum.BuildRequest(0x5A, 0x07, new byte[] { 0x35, 0x36, 0x37, 0x38 }), new DissectContext { IsTx = true });
+            AssertContains(rep07Req, "0x07 (修改蓝牙密码)", "JBD 0x07 request description");
+
+            string rep84Resp = ProtocolDissector.DissectFrame(JbdChecksum.BuildResponse(0x0B, 0x84, new byte[0]), new DissectContext { IsTx = false });
+            AssertContains(rep84Resp, "0x0B (修改工厂密码响应)", "JBD 0x0B response description");
+            AssertContains(rep84Resp, "0x84 (错误: 修改工厂密码失败)", "JBD 0x84 status description");
+
+            // 2. 0x5A 0xFB MOS control request payload (YY=0x00/0x01/0x03/0x0A, XX=0x00/0x01)
+            byte[] yys = new byte[] { 0x00, 0x01, 0x03, 0x0A };
+            string[] yyLabels = new string[] { "放电MOS", "充电MOS", "预放电MOS", "全部MOS(充+放)" };
+            for (int yi = 0; yi < yys.Length; yi++)
+            {
+                for (byte xx = 0; xx <= 1; xx++)
+                {
+                    byte[] fbReq = JbdChecksum.BuildRequest(0x5A, 0xFB, new byte[] { yys[yi], xx });
+                    string fbRep = ProtocolDissector.DissectFrame(fbReq, new DissectContext { IsTx = true });
+                    AssertContains(fbRep, "0xFB 控制载荷", "JBD 0xFB payload label");
+                    AssertContains(fbRep, string.Format("YY=0x{0:X2} ({1})", yys[yi], yyLabels[yi]), "JBD 0xFB target " + yyLabels[yi]);
+                    string actStr = xx == 0x00 ? "开启(解除软件锁)" : "关闭(软件锁死)";
+                    AssertContains(fbRep, string.Format("XX=0x{0:X2} ({1})", xx, actStr), "JBD 0xFB action " + actStr);
+                }
+            }
+
+            // 3. 0x03 full decode + 9B alarm/extCap/balCurr tail + CALLBACK_ID
+            byte[] cbId = new byte[] { 0xAA, 0xBB, 0xCC, 0xDD };
+            string rep03 = DissectJbdSlaveExchange(slave, model, 0xA5, 0x03, new byte[0], cbId, 0, 0);
+            AssertContains(rep03, "CALLBACK", "JBD 0x03 CALLBACK row");
+            AssertContains(rep03, "AA BB CC DD", "JBD 0x03 CALLBACK bytes");
+            AssertContains(rep03, "0x03 状态遥测属性", "JBD 0x03 payload table");
+            AssertContains(rep03, "52.40 V", "JBD 0x03 voltage");
+            AssertContains(rep03, "环境湿度", "JBD 0x03 9B tail humidity");
+            AssertContains(rep03, "告警状态字 (Alarm)", "JBD 0x03 9B tail alarm");
+            AssertContains(rep03, "单体OV(Bit0)", "JBD 0x03 9B tail WarnSingleOverVolt");
+            AssertContains(rep03, "压差大(Bit10)", "JBD 0x03 9B tail WarnVoltDiff");
+            AssertContains(rep03, "尾部满充容量", "JBD 0x03 9B tail extFullCap");
+            AssertContains(rep03, "尾部剩余容量", "JBD 0x03 9B tail extRemCap");
+            AssertContains(rep03, "均衡电流", "JBD 0x03 9B tail balCurr");
+
+            // 4. 0x04 cells, 0x05 HW version, 0xAA 12 protection counters, 0x00 chip scheme, 0xFA params/ASCII, 0xF6 cell IR
+            string rep04 = DissectJbdSlaveExchange(slave, model, 0xA5, 0x04, new byte[0], null, 0, 0);
+            AssertContains(rep04, "0x04 电芯电压", "JBD 0x04 table");
+            AssertContains(rep04, "Cell #1", "JBD 0x04 Cell #1");
+            AssertContains(rep04, "Cell #16", "JBD 0x04 Cell #16");
+
+            string rep05 = DissectJbdSlaveExchange(slave, model, 0xA5, 0x05, new byte[0], null, 0, 0);
+            AssertContains(rep05, "硬件型号 ASCII: JBD-UP16S012-V12", "JBD 0x05 HW version");
+
+            string repAA = DissectJbdSlaveExchange(slave, model, 0xA5, 0xAA, new byte[0], null, 0, 0);
+            AssertContains(repAA, "0xAA 保护历史统计", "JBD 0xAA table");
+            for (int i = 0; i < ProtocolRegisterMaps.JbdAaCounterNames.Length; i++)
+            {
+                AssertContains(repAA, ProtocolRegisterMaps.JbdAaCounterNames[i], "JBD 0xAA counter " + i);
+            }
+
+            string rep00 = DissectJbdSlaveExchange(slave, model, 0xA5, 0x00, new byte[0], null, 0, 0);
+            AssertContains(rep00, "芯片方案: TI 方案 (0x0000)", "JBD 0x00 TI chip scheme");
+
+            string repFaParams = DissectJbdSlaveExchange(slave, model, 0xA5, 0xFA, new byte[] { 0x00, 0x00, 32 }, null, 0x0000, 32);
+            AssertContains(repFaParams, "0xFA 配置参数", "JBD 0xFA numeric table");
+            AssertContains(repFaParams, "Param 0x0000", "JBD 0xFA Param 0x0000");
+
+            string repFa38 = DissectJbdSlaveExchange(slave, model, 0xA5, 0xFA, new byte[] { 0x00, 0x38, 16 }, null, 0x0038, 16);
+            AssertContains(repFa38, "0xFA 字符串 (0x0038): DGJBD", "JBD 0xFA 0x0038 ASCII");
+
+            string repFa48 = DissectJbdSlaveExchange(slave, model, 0xA5, 0xFA, new byte[] { 0x00, 0x48, 16 }, null, 0x0048, 16);
+            AssertContains(repFa48, "0xFA 字符串 (0x0048): JBD-BMS-V12-PROT", "JBD 0xFA 0x0048 ASCII");
+
+            string repFa58 = DissectJbdSlaveExchange(slave, model, 0xA5, 0xFA, new byte[] { 0x00, 0x58, 16 }, null, 0x0058, 16);
+            AssertContains(repFa58, "0xFA 字符串 (0x0058): SN2026110500123", "JBD 0xFA 0x0058 ASCII");
+
+            string repF6Read = DissectJbdSlaveExchange(slave, model, 0xA5, 0xF6, new byte[0], null, 0, 0);
+            AssertContains(repF6Read, "0xF6 电芯内阻", "JBD 0xF6 table");
+            AssertContains(repF6Read, "Cell #1 内阻", "JBD 0xF6 Cell #1 IR");
+            AssertContains(repF6Read, "Cell #16 内阻", "JBD 0xF6 Cell #16 IR");
+            AssertContains(repF6Read, "mΩ", "JBD 0xF6 unit mΩ");
+
+            string repF6WriteAck = ProtocolDissector.DissectFrame(JbdChecksum.BuildResponse(0xF6, 0x00, new byte[0]), new DissectContext { IsTx = false });
+            AssertContains(repF6WriteAck, "0xF6 写电芯内阻确认 OK", "JBD 0xF6 write ACK");
         }
     }
 }

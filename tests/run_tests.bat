@@ -13,7 +13,7 @@ if not exist %CSC% (
 )
 
 set ROOT=%~dp0..\
-%CSC% /nologo /warn:4 /target:exe /platform:anycpu /optimize+ /out:"%~dp0BmsSelfTests.exe" "%ROOT%BmsDataModel.cs" "%ROOT%ParameterValidator.cs" "%ROOT%BmsProtocols.cs" "%ROOT%MasterCaptureModels.cs" "%ROOT%MasterPollingEngine.cs" "%ROOT%MasterModbusCodecs.cs" "%ROOT%MasterPylonJbdCodecs.cs" "%ROOT%SerialCommManager.cs" "%~dp0BmsSelfTests.cs"
+%CSC% /nologo /warn:4 /target:exe /platform:anycpu /optimize+ /out:"%~dp0BmsSelfTests.exe" "%ROOT%BmsDataModel.cs" "%ROOT%ParameterValidator.cs" "%ROOT%ProtocolRegisterMaps.cs" "%ROOT%ProtocolDissector.cs" "%ROOT%BmsProtocols.cs" "%ROOT%MasterCaptureModels.cs" "%ROOT%MasterPollingEngine.cs" "%ROOT%MasterModbusCodecs.cs" "%ROOT%MasterPylonJbdCodecs.cs" "%ROOT%SerialCommManager.cs" "%~dp0BmsSelfTests.cs"
 set CSC_ERR=%ERRORLEVEL%
 if %CSC_ERR% neq 0 (
     echo [ERROR] Test compilation failed! ^(exit code: %CSC_ERR%^)
