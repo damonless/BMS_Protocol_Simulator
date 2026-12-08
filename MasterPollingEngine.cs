@@ -278,7 +278,12 @@ namespace BMS_Protocol_Simulator
         public string LastScanDisconnectReason { get; private set; }
         public MasterPollingEngine() : this(CaptureRingBuffer.DefaultCapacity) { }
         public MasterPollingEngine(int captureCapacity) { CaptureBuffer = new CaptureRingBuffer(captureCapacity); }
-        public static IMasterProtocolCodec CreateDefaultCodec(IBmsProtocolHandler handler) { if (handler == null) throw new ArgumentNullException("handler"); return new LegacyHandlerMasterCodec(handler); }
+        public static IMasterProtocolCodec CreateDefaultCodec(IBmsProtocolHandler handler)
+        {
+            if (handler == null) throw new ArgumentNullException("handler");
+            IMasterProtocolCodec codec = MasterModbusCodecs.TryCreate(handler);
+            return codec != null ? codec : new LegacyHandlerMasterCodec(handler);
+        }
         public MasterTelemetrySnapshot GetSnapshotCopy() { lock (_snapshotLock) { return _masterSnapshot.Clone(); } }
         public LatencyStatsSnapshot GetLatencyStats() { return _latencyStats.GetSnapshot(); }
         public void ResetTelemetryAndStats() { lock (_snapshotLock) { _masterSnapshot.Reset(); } _latencyStats.Reset(); }

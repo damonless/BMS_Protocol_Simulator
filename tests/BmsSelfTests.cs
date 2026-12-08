@@ -54,6 +54,11 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite4_CaptureRingBuffer_20000Bound_And_ZeroSilentDropAnomalies", Suite4_CaptureRingBuffer_20000Bound_And_ZeroSilentDropAnomalies);
             RunTest("Suite4_MasterScanner_EchoRejection_JbdSingle_WrongId_AndCancel", Suite4_MasterScanner_EchoRejection_JbdSingle_WrongId_AndCancel);
             RunTest("Suite4_MasterPollingEngine_EndToEnd_SixProtocols_Loopback", Suite4_MasterPollingEngine_EndToEnd_SixProtocols_Loopback);
+            RunTest("Suite4_CvteMasterCodec_FullProfile_CellsTempsIdentity_AndExceptions", Suite4_CvteMasterCodec_FullProfile_CellsTempsIdentity_AndExceptions);
+            RunTest("Suite4_GrowattMasterCodec_Handshake10_FullProfile_AndChemistryBits", Suite4_GrowattMasterCodec_Handshake10_FullProfile_AndChemistryBits);
+            RunTest("Suite4_VoltronicMasterCodec_ContextDispatch_Short0070_C000_F0_AndFull", Suite4_VoltronicMasterCodec_ContextDispatch_Short0070_C000_F0_AndFull);
+            RunTest("Suite4_ShengyangMasterCodec_FFFFSentinel_0x11Dynamic_AndBit1_8_9_12", Suite4_ShengyangMasterCodec_FFFFSentinel_0x11Dynamic_AndBit1_8_9_12);
+            RunTest("Suite4_ModbusFourCodecs_DefaultRouting_And_ZeroFakeDefaults", Suite4_ModbusFourCodecs_DefaultRouting_And_ZeroFakeDefaults);
 
             // Suite 5: ParameterValidator, H9 & Interlocks
             RunTest("Suite5_ParameterValidator_CoreBounds", Suite5_ParameterValidator_CoreBounds);
@@ -2833,6 +2838,541 @@ namespace BMS_Protocol_Simulator
             // 6. JBD (2 phases)
             BmsDataModel jbdSlave = new BmsDataModel { Voltage = 51.85, Current = -5.60, SOC = 64.0, CellCount = 16 };
             AssertProtocolLoopbackEndToEnd(new JbdBinaryHandler(), 1, jbdSlave, 51.85, 0.01);
+        }
+
+        private static byte[] BuildStandardModbusReadResponse(byte id, byte fc, ushort[] regs)
+        {
+            int regCount = regs != null ? regs.Length : 0;
+            byte[] body = new byte[3 + regCount * 2];
+            body[0] = id;
+            body[1] = fc;
+            body[2] = (byte)(regCount * 2);
+            for (int i = 0; i < regCount; i++)
+            {
+                body[3 + i * 2] = (byte)(regs[i] >> 8);
+                body[3 + i * 2 + 1] = (byte)(regs[i] & 0xFF);
+            }
+            return BuildModbusArbitrary(body);
+        }
+
+        private static byte[] BuildVoltronicReadResponse(byte id, ushort[] regs)
+        {
+            int regCount = regs != null ? regs.Length : 0;
+            byte[] body = new byte[4 + regCount * 2];
+            body[0] = id;
+            body[1] = 0x03;
+            body[2] = (byte)(regCount >> 8);
+            body[3] = (byte)(regCount & 0xFF);
+            for (int i = 0; i < regCount; i++)
+            {
+                body[4 + i * 2] = (byte)(regs[i] >> 8);
+                body[4 + i * 2 + 1] = (byte)(regs[i] & 0xFF);
+            }
+            return BuildModbusArbitrary(body);
+        }
+
+        private static List<PollTransaction> RunPollPhasesThroughSlave(MasterPollingEngine engine, IMasterProtocolCodec codec, IBmsProtocolHandler slave, BmsDataModel model, byte targetId, PollProfile profile)
+        {
+            FakeLoopbackTransport transport = new FakeLoopbackTransport();
+            transport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (slave.TryProcessQuery(tx, tx.Length, model, false, targetId, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+
+            List<PollTransaction> txs = new List<PollTransaction>();
+            int phases = codec.GetPhaseCount(profile);
+            for (int p = 0; p < phases; p++)
+            {
+                MasterPollRequest req = codec.BuildPollRequest(targetId, p, profile);
+                PollTransaction tx = engine.ExecuteTransaction(transport, codec, req);
+                AssertEqual(PollTransactionStatus.Completed, tx.Status, codec.ProtocolName + " phase " + p + " Completed");
+                txs.Add(tx);
+            }
+            return txs;
+        }
+
+        private static void Suite4_CvteMasterCodec_FullProfile_CellsTempsIdentity_AndExceptions()
+        {
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 53.00;
+            model.Current = 12.50;
+            model.Temperature = 28.0;
+            model.SOC = 100.0;
+            model.SOH = 100.0;
+            model.RemainingCapacity = 100.0;
+            model.FullCapacity = 100.0;
+            model.MaxChargeCurrent = 100.0;
+            model.CVVoltage = 56.00;
+            model.CycleCount = 50;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 120;
+
+            CvteModbusHandler slave = new CvteModbusHandler();
+            CvteMasterCodec codec = new CvteMasterCodec();
+            AssertEqual(5, codec.GetPhaseCount(PollProfile.Full), "CVTE Full profile has 5 phases");
+            AssertEqual(1, codec.GetPhaseCount(PollProfile.Standard), "CVTE Standard profile has 1 phase");
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(engine, codec, slave, model, 1, PollProfile.Full);
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(53.00, snap.Voltage.Value, 0.01, "CVTE Voltage");
+            AssertDoubleEqual(12.50, snap.Current.Value, 0.01, "CVTE Current");
+            AssertDoubleEqual(56.00, snap.CVVoltage.Value, 0.01, "CVTE CVVoltage");
+            AssertEqual(16, snap.CellCount.Value, "CVTE CellCount == 16");
+            AssertTrue(snap.CellVoltagesMv != null && snap.CellVoltagesMv.Length == 16, "CVTE 16S CellVoltagesMv");
+            ushort minCell = ushort.MaxValue;
+            ushort maxCell = 0;
+            for (int i = 0; i < snap.CellVoltagesMv.Length; i++)
+            {
+                if (snap.CellVoltagesMv[i] < minCell) minCell = snap.CellVoltagesMv[i];
+                if (snap.CellVoltagesMv[i] > maxCell) maxCell = snap.CellVoltagesMv[i];
+            }
+            AssertEqual(120, maxCell - minCell, "CVTE cell delta == 120mV");
+            AssertEqual(maxCell.ToString(CultureInfo.InvariantCulture), snap.ExtraFields["MaxCellV_mV"], "CVTE MaxCellV_mV");
+            AssertEqual(minCell.ToString(CultureInfo.InvariantCulture), snap.ExtraFields["MinCellV_mV"], "CVTE MinCellV_mV");
+            AssertEqual("120", snap.ExtraFields["CellDiff_mV"], "CVTE CellDiff_mV");
+
+            AssertEqual("28", snap.ExtraFields["EnvTemp_C"], "CVTE EnvTemp_C");
+            AssertEqual("28", snap.ExtraFields["MosTemp1_C"], "CVTE MosTemp1_C");
+            AssertEqual("28", snap.ExtraFields["MosTemp2_C"], "CVTE MosTemp2_C");
+            AssertEqual("28", snap.ExtraFields["MosTemp3_C"], "CVTE MosTemp3_C");
+            AssertEqual("4", snap.ExtraFields["NtcCount"], "CVTE NtcCount");
+            AssertTrue(snap.TemperaturesC != null && snap.TemperaturesC.Length == 4, "CVTE 4 NTC channels");
+            AssertDoubleEqual(28.0, snap.TemperaturesC[0], 0.01, "CVTE NTC1");
+            AssertDoubleEqual(27.0, snap.TemperaturesC[1], 0.01, "CVTE NTC2 (min temp)");
+            AssertDoubleEqual(28.0, snap.TemperaturesC[2], 0.01, "CVTE NTC3");
+            AssertDoubleEqual(28.0, snap.TemperaturesC[3], 0.01, "CVTE NTC4");
+
+            AssertEqual("CVTEBMS000000001", snap.SerialNumber, "CVTE SerialNumber");
+            AssertEqual("V1.3", snap.FirmwareVersion, "CVTE FirmwareVersion");
+            AssertEqual("CVTE_COM", snap.ExtraFields["ProtocolSignature"], "CVTE ProtocolSignature");
+            AssertTrue(snap.RawBitmaps.ContainsKey("0x0020"), "CVTE RawBitmaps[0x0020] present");
+            AssertTrue(snap.RawBitmaps.ContainsKey("0x0027"), "CVTE RawBitmaps[0x0027] present");
+            AssertTrue(snap.RawBitmaps.ContainsKey("0x0028"), "CVTE RawBitmaps[0x0028] present");
+
+            // Guard H5: 0x0028 Bit6=1 is reserved and must keep WarnLowCapacity == null
+            byte[] h5Frame = BuildStandardModbusReadResponse(1, 0x03, new ushort[] { 0x0040 });
+            MasterPollRequest h5Req = new MasterPollRequest
+            {
+                TargetId = 1,
+                FunctionCode = 0x03,
+                StartAddress = 0x0028,
+                RegisterCount = 1,
+                FrameBytes = BuildModbusRead(1, 0x03, 0x0028, 1)
+            };
+            MasterTelemetrySnapshot h5Snap = new MasterTelemetrySnapshot();
+            MasterDecodeResult h5Dec = codec.DecodeResponse(h5Req, h5Frame, h5Frame.Length, h5Snap);
+            AssertTrue(h5Dec.Success, "CVTE H5 0x0028 frame decode succeeded");
+            AssertEqual("0x0040", h5Snap.RawBitmaps["0x0028"], "CVTE H5 RawBitmaps[0x0028] == 0x0040");
+            AssertFalse(h5Snap.WarnLowCapacity.HasValue, "CVTE H5 Guard: WarnLowCapacity stays null for Bit6=1");
+            AssertFalse(h5Snap.WarnSingleOverVolt.Value, "CVTE H5: Bit0 remains false");
+
+            // 0x10 Write ACK returns Completed
+            FakeLoopbackTransport slaveTransport = new FakeLoopbackTransport();
+            slaveTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                byte[] resp;
+                string info;
+                if (slave.TryProcessQuery(tx, tx.Length, model, false, 1, out resp, out info) && resp != null)
+                {
+                    return new List<ScheduledChunk> { new ScheduledChunk(1, resp) };
+                }
+                return null;
+            };
+            MasterPollRequest writeReq = new MasterPollRequest
+            {
+                TargetId = 1,
+                FunctionCode = 0x10,
+                StartAddress = 0x00C8,
+                RegisterCount = 1,
+                FrameBytes = BuildModbusWriteMultiple(1, 0x00C8, new ushort[] { 0x0001 }),
+                RequestTag = "FC=0x10 0x00C8+1"
+            };
+            PollTransaction writeTx = engine.ExecuteTransaction(slaveTransport, codec, writeReq);
+            AssertEqual(PollTransactionStatus.Completed, writeTx.Status, "CVTE 0x10 write ACK Completed");
+
+            // Modbus 0x83 exception frame returns ExceptionResponse and does not pollute snapshot
+            FakeLoopbackTransport exTransport = new FakeLoopbackTransport();
+            exTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildModbusArbitrary(new byte[] { 0x01, 0x83, 0x02 })) };
+            };
+            PollTransaction exTx = engine.ExecuteTransaction(exTransport, codec, codec.BuildPollRequest(1, 0, PollProfile.Full));
+            AssertEqual(PollTransactionStatus.ExceptionResponse, exTx.Status, "CVTE 0x83 returns ExceptionResponse");
+
+            MasterTelemetrySnapshot afterEx = engine.GetSnapshotCopy();
+            AssertEqual(1L, afterEx.ExceptionFrames, "CVTE ExceptionFrames == 1");
+            AssertDoubleEqual(53.00, afterEx.Voltage.Value, 0.01, "CVTE Voltage preserved after 0x83");
+            AssertEqual("CVTEBMS000000001", afterEx.SerialNumber, "CVTE SerialNumber preserved after 0x83");
+            AssertEqual("V1.3", afterEx.FirmwareVersion, "CVTE FirmwareVersion preserved after 0x83");
+            AssertEqual("CVTE_COM", afterEx.ExtraFields["ProtocolSignature"], "CVTE ProtocolSignature preserved after 0x83");
+            AssertEqual(16, afterEx.CellVoltagesMv.Length, "CVTE CellVoltagesMv preserved after 0x83");
+        }
+
+        private static void Suite4_GrowattMasterCodec_Handshake10_FullProfile_AndChemistryBits()
+        {
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 53.00;
+            model.Current = -10.00;
+            model.Temperature = 27.0;
+            model.SOC = 85.0;
+            model.SOH = 99.0;
+            model.CVVoltage = 56.20;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 80;
+
+            GrowattModbusHandler slave = new GrowattModbusHandler();
+            GrowattMasterCodec codec = new GrowattMasterCodec();
+            AssertEqual(4, codec.GetPhaseCount(PollProfile.Full), "Growatt Full profile has 4 phases");
+            AssertEqual(1, codec.GetPhaseCount(PollProfile.Standard), "Growatt Standard profile has 1 phase");
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            List<PollTransaction> txs = RunPollPhasesThroughSlave(engine, codec, slave, model, 1, PollProfile.Full);
+
+            // Verify Phase 0 handshake 0x10 0x0013 [0x0000] and 8B ACK
+            MasterPollRequest req0 = codec.BuildPollRequest(1, 0, PollProfile.Full);
+            AssertEqual((byte)0x10, req0.FunctionCode, "Growatt Phase 0 FC == 0x10");
+            AssertEqual((ushort)0x0013, req0.StartAddress, "Growatt Phase 0 Start == 0x0013");
+            AssertBytesEqual(BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 }), req0.FrameBytes, "Growatt Phase 0 handshake frame");
+            AssertEqual(8, txs[0].RxBytes.Length, "Growatt Phase 0 8B ACK");
+            AssertEqual((byte)0x10, txs[0].RxBytes[1], "Growatt Phase 0 ACK FC=0x10");
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertTrue(snap.CellVoltagesMv != null && snap.CellVoltagesMv.Length == 16, "Growatt 16S CellVoltagesMv (1mV)");
+            AssertEqual((ushort)3352, snap.CellVoltagesMv[0], "Growatt Cell 1 == 3352mV");
+            AssertEqual((ushort)3272, snap.CellVoltagesMv[1], "Growatt Cell 2 == 3272mV");
+            AssertEqual("GROWATT1", snap.SerialNumber, "Growatt SerialNumber");
+            AssertEqual("BMS:0x0100/PACK:0x0101", snap.ManufacturerName, "Growatt ManufacturerName");
+            AssertEqual("5000", snap.ExtraFields["UsingCapacity_Wh"], "Growatt UsingCapacity_Wh == 5000");
+            AssertEqual("80", snap.ExtraFields["DeltaCellV_mV"], "Growatt DeltaCellV_mV");
+            AssertEqual("V2.1", snap.FirmwareVersion, "Growatt FirmwareVersion");
+
+            // Custom 0x0013+23 frame: 0x0022 Bit14..15 = 01 (NCM = 0x4000), 0x0014 Bit10 = 1 (WarnVoltDiff = 0x0400)
+            ushort[] customRegs = new ushort[23];
+            customRegs[0x0014 - 0x0013] = 0x0400;
+            customRegs[0x0016 - 0x0013] = 5300;
+            customRegs[0x0022 - 0x0013] = 0x4000;
+            FakeLoopbackTransport customTransport = new FakeLoopbackTransport();
+            customTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildStandardModbusReadResponse(1, 0x03, customRegs)) };
+            };
+            PollTransaction chemTx = engine.ExecuteTransaction(customTransport, codec, codec.BuildPollRequest(1, 1, PollProfile.Full));
+            AssertEqual(PollTransactionStatus.Completed, chemTx.Status, "Growatt custom chemistry frame Completed");
+            MasterTelemetrySnapshot chemSnap = engine.GetSnapshotCopy();
+            AssertEqual("NCM", chemSnap.ExtraFields["BatteryChemistry"], "Growatt BatteryChemistry == NCM");
+            AssertEqual(true, chemSnap.WarnVoltDiff.Value, "Growatt 0x0014 Bit10 WarnVoltDiff == true");
+
+            // 0x83 and 0x90 exception frames must not pollute snapshot
+            FakeLoopbackTransport ex83Transport = new FakeLoopbackTransport();
+            ex83Transport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildModbusArbitrary(new byte[] { 0x01, 0x83, 0x02 })) };
+            };
+            PollTransaction ex83Tx = engine.ExecuteTransaction(ex83Transport, codec, codec.BuildPollRequest(1, 1, PollProfile.Full));
+            AssertEqual(PollTransactionStatus.ExceptionResponse, ex83Tx.Status, "Growatt 0x83 returns ExceptionResponse");
+
+            FakeLoopbackTransport ex90Transport = new FakeLoopbackTransport();
+            ex90Transport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildModbusArbitrary(new byte[] { 0x01, 0x90, 0x03 })) };
+            };
+            PollTransaction ex90Tx = engine.ExecuteTransaction(ex90Transport, codec, codec.BuildPollRequest(1, 0, PollProfile.Full));
+            AssertEqual(PollTransactionStatus.ExceptionResponse, ex90Tx.Status, "Growatt 0x90 returns ExceptionResponse");
+
+            MasterTelemetrySnapshot afterEx = engine.GetSnapshotCopy();
+            AssertEqual(2L, afterEx.ExceptionFrames, "Growatt ExceptionFrames == 2");
+            AssertDoubleEqual(53.00, afterEx.Voltage.Value, 0.01, "Growatt Voltage preserved after exceptions");
+            AssertEqual("GROWATT1", afterEx.SerialNumber, "Growatt SerialNumber preserved after exceptions");
+            AssertEqual("NCM", afterEx.ExtraFields["BatteryChemistry"], "Growatt BatteryChemistry preserved after exceptions");
+            AssertEqual(true, afterEx.WarnVoltDiff.Value, "Growatt WarnVoltDiff preserved after exceptions");
+            AssertEqual("5000", afterEx.ExtraFields["UsingCapacity_Wh"], "Growatt UsingCapacity_Wh preserved after exceptions");
+        }
+
+        private static void Suite4_VoltronicMasterCodec_ContextDispatch_Short0070_C000_F0_AndFull()
+        {
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 52.8;
+            model.Current = -20.0;
+            model.Temperature = 28.0;
+            model.SOC = 80.0;
+            model.RemainingCapacity = 50.0;
+            model.FullCapacity = 100.0;
+            model.CVVoltage = 56.4;
+            model.CutoffVoltage = 42.0;
+            model.MaxChargeCurrent = 80.0;
+            model.MaxDischargeCurrent = 90.0;
+            model.CellCount = 16;
+
+            VoltronicModbusHandler slave = new VoltronicModbusHandler();
+            VoltronicMasterCodec codec = new VoltronicMasterCodec();
+            AssertEqual(6, codec.GetPhaseCount(PollProfile.Full), "Voltronic Full profile has 6 phases");
+            AssertEqual(4, codec.GetPhaseCount(PollProfile.Standard), "Voltronic Standard profile has 4 phases");
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(engine, codec, slave, model, 1, PollProfile.Full);
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(52.8, snap.Voltage.Value, 0.05, "Voltronic Voltage");
+            AssertDoubleEqual(-20.0, snap.Current.Value, 0.05, "Voltronic Current");
+            AssertTrue(snap.TemperaturesC != null && snap.TemperaturesC.Length == 10, "Voltronic 10 temperature channels");
+            for (int i = 0; i < snap.TemperaturesC.Length; i++)
+            {
+                AssertDoubleEqual(28.0, snap.TemperaturesC[i], 0.1, "Voltronic temp[" + i + "] ~28.0C");
+            }
+            AssertDoubleEqual(28.0, snap.Temperature.Value, 0.1, "Voltronic avg Temperature ~28.0C");
+            AssertEqual("9000", snap.ExtraFields["RunTimeToEmptySec"], "Voltronic 0x0075..76 RunTimeToEmptySec == 9000");
+            AssertEqual(16, snap.CellCount.Value, "Voltronic CellCount == 16");
+            AssertTrue(snap.CellVoltagesMv != null && snap.CellVoltagesMv.Length == 16, "Voltronic 0x0010..24 16S CellVoltagesMv");
+            AssertEqual("V1.0.0.1", snap.FirmwareVersion, "Voltronic 0x0001..06 FirmwareVersion");
+            AssertEqual("H1.0.0.1", snap.HardwareVersion, "Voltronic 0x0001..06 HardwareVersion");
+
+            // Context dispatch zero-collision: 0x0026..2F (len 10) vs 0x0060..69 (len 10)
+            MasterTelemetrySnapshot ctxSnap = new MasterTelemetrySnapshot();
+            ushort[] tenTempLikeRegs = new ushort[] { 3012, 3012, 0x0002, 0x0001, 0x0002, 0x0002, 0x0002, 0x0001, 0x0002, 0x00F0 };
+            MasterPollRequest req0026 = new MasterPollRequest
+            {
+                TargetId = 1,
+                FunctionCode = 0x03,
+                StartAddress = 0x0026,
+                RegisterCount = 10,
+                FrameBytes = BuildModbusRead(1, 0x03, 0x0026, 10)
+            };
+            byte[] resp0026 = BuildVoltronicReadResponse(1, tenTempLikeRegs);
+            MasterDecodeResult dec0026 = codec.DecodeResponse(req0026, resp0026, resp0026.Length, ctxSnap);
+            AssertTrue(dec0026.Success, "Voltronic 0x0026 len 10 decoded");
+            AssertFalse(ctxSnap.WarnGlobalOverVolt.HasValue, "Voltronic 0x0026 len 10 must not trigger alarm matrix");
+            AssertFalse(ctxSnap.ProtSystemFault.HasValue, "Voltronic 0x0026 len 10 must not set ProtSystemFault");
+            AssertEqual((ushort)3012, ctxSnap.RawRegisters["0x0026"], "Voltronic 0x0026 raw recorded");
+
+            // 0x0060..69 with 0x0060 = 0x00F0 -> ProtSystemFault == true
+            model.ProtSystemFault = true;
+            MasterPollRequest req0060 = codec.BuildPollRequest(1, 2, PollProfile.Full);
+            AssertEqual((ushort)0x0060, req0060.StartAddress, "Voltronic Phase 2 Start == 0x0060");
+            byte[] resp0060 = InvokeSlaveQuery(slave, req0060.FrameBytes, model, 1);
+            MasterDecodeResult dec0060 = codec.DecodeResponse(req0060, resp0060, resp0060.Length, ctxSnap);
+            AssertTrue(dec0060.Success, "Voltronic 0x0060 len 10 decoded");
+            AssertEqual(true, ctxSnap.ProtSystemFault.Value, "Voltronic 0x0060 = 0x00F0 sets ProtSystemFault == true");
+
+            // Short 0x0070 response (len 3): CVVoltage / CutoffVoltage / MaxChargeCurrent all decoded
+            MasterTelemetrySnapshot short0070Snap = new MasterTelemetrySnapshot();
+            MasterPollRequest reqShort0070 = new MasterPollRequest
+            {
+                TargetId = 1,
+                FunctionCode = 0x03,
+                StartAddress = 0x0070,
+                RegisterCount = 3,
+                FrameBytes = BuildModbusRead(1, 0x03, 0x0070, 3)
+            };
+            byte[] respShort0070 = BuildVoltronicReadResponse(1, new ushort[] { 558, 435, 655 });
+            MasterDecodeResult decShort0070 = codec.DecodeResponse(reqShort0070, respShort0070, respShort0070.Length, short0070Snap);
+            AssertTrue(decShort0070.Success, "Voltronic short 0x0070 len 3 decoded");
+            AssertDoubleEqual(55.8, short0070Snap.CVVoltage.Value, 0.01, "Voltronic short 0x0070 CVVoltage");
+            AssertDoubleEqual(43.5, short0070Snap.CutoffVoltage.Value, 0.01, "Voltronic short 0x0070 CutoffVoltage");
+            AssertDoubleEqual(65.5, short0070Snap.MaxChargeCurrent.Value, 0.01, "Voltronic short 0x0070 MaxChargeCurrent");
+            AssertFalse(short0070Snap.MaxDischargeCurrent.HasValue, "Voltronic short 0x0070 leaves MaxDischargeCurrent null");
+
+            // 0x0074 supports both 0x00C0 and 0xC000 (HighByteShifted)
+            MasterPollRequest req0074 = new MasterPollRequest
+            {
+                TargetId = 1,
+                FunctionCode = 0x03,
+                StartAddress = 0x0074,
+                RegisterCount = 1,
+                FrameBytes = BuildModbusRead(1, 0x03, 0x0074, 1)
+            };
+            MasterTelemetrySnapshot snap00C0 = new MasterTelemetrySnapshot();
+            byte[] resp00C0 = BuildVoltronicReadResponse(1, new ushort[] { 0x00C0 });
+            AssertTrue(codec.DecodeResponse(req0074, resp00C0, resp00C0.Length, snap00C0).Success, "Voltronic 0x0074=0x00C0 decoded");
+            AssertEqual(true, snap00C0.StatusChargeEnable.Value, "0x00C0 StatusChargeEnable");
+            AssertEqual(true, snap00C0.StatusDischargeEnable.Value, "0x00C0 StatusDischargeEnable");
+            AssertFalse(snap00C0.ExtraFields.ContainsKey("Status0074Format"), "0x00C0 does not set HighByteShifted");
+
+            MasterTelemetrySnapshot snapC000 = new MasterTelemetrySnapshot();
+            byte[] respC000 = BuildVoltronicReadResponse(1, new ushort[] { 0xC000 });
+            AssertTrue(codec.DecodeResponse(req0074, respC000, respC000.Length, snapC000).Success, "Voltronic 0x0074=0xC000 decoded");
+            AssertEqual(true, snapC000.StatusChargeEnable.Value, "0xC000 StatusChargeEnable");
+            AssertEqual(true, snapC000.StatusDischargeEnable.Value, "0xC000 StatusDischargeEnable");
+            AssertEqual("HighByteShifted", snapC000.ExtraFields["Status0074Format"], "0xC000 sets HighByteShifted");
+        }
+
+        private static void Suite4_ShengyangMasterCodec_FFFFSentinel_0x11Dynamic_AndBit1_8_9_12()
+        {
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 52.80;
+            model.Current = 15.00;
+            model.Temperature = 26.5;
+            model.SOC = 76.0;
+            model.SOH = 98.5;
+            model.RemainingCapacity = 76.0;
+            model.FullCapacity = 100.0;
+            model.MaxChargeCurrent = 80.0;
+            model.CVVoltage = 56.00;
+            model.CycleCount = 42;
+            model.CellCount = 16;
+            model.CellImbalanceMv = 60;
+
+            LibModbusHandler slave = new LibModbusHandler();
+            ShengyangMasterCodec codec = new ShengyangMasterCodec();
+            AssertEqual(2, codec.GetPhaseCount(PollProfile.Full), "Shengyang Full profile has 2 phases");
+
+            MasterPollingEngine engine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(engine, codec, slave, model, 1, PollProfile.Full);
+
+            MasterTelemetrySnapshot snap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(52.80, snap.Voltage.Value, 0.01, "Shengyang Voltage");
+            AssertEqual("26.5", snap.ExtraFields["EnvTemp_C"], "Shengyang 0x1004 EnvTemp_C");
+            AssertEqual("3330", snap.ExtraFields["MaxCellV_mV"], "Shengyang 0x100D MaxCellV_mV");
+            AssertEqual("3270", snap.ExtraFields["MinCellV_mV"], "Shengyang 0x100E MinCellV_mV");
+            AssertEqual("26.5", snap.ExtraFields["MaxCellTemp_C"], "Shengyang 0x1010 MaxCellTemp_C");
+            AssertEqual("26.5", snap.ExtraFields["MinCellTemp_C"], "Shengyang 0x1011 MinCellTemp_C");
+            AssertEqual("26.5", snap.ExtraFields["FetTemp_C"], "Shengyang 0x1012 FetTemp_C");
+            AssertEqual("100.00", snap.ExtraFields["DesignCapacity_Ah"], "Shengyang 0x1015 DesignCapacity_Ah");
+            AssertEqual("false", snap.ExtraFields["TempSensorFault"], "Shengyang 0x1007 Bit1 == false");
+            AssertEqual("true", snap.ExtraFields["Charging"], "Shengyang 0x1007 Bit8 Charging == true");
+            AssertEqual("false", snap.ExtraFields["Discharging"], "Shengyang 0x1007 Bit9 Discharging == false");
+            AssertEqual(true, snap.StatusChargeEnable.Value, "Shengyang 0x1007 Bit10 StatusChargeEnable");
+            AssertEqual(true, snap.StatusDischargeEnable.Value, "Shengyang 0x1007 Bit11 StatusDischargeEnable");
+            AssertEqual("true", snap.ExtraFields["ChgCurrentLimitOn"], "Shengyang 0x1007 Bit12 ChgCurrentLimitOn == true");
+            AssertEqual("P16S50A-6232", snap.BatteryModel, "Shengyang 0x11 BatteryModel");
+            AssertEqual("V1.00", snap.FirmwareVersion, "Shengyang 0x11 FirmwareVersion");
+            AssertEqual("V1.20", snap.HardwareVersion, "Shengyang 0x11 HardwareVersion");
+            AssertEqual("20161111011800400026", snap.SerialNumber, "Shengyang 0x11 SerialNumber");
+
+            // Verify 0x1007 Bit1 (TempSensorFault) and Bit9 (Discharging) via slave
+            BmsDataModel faultModel = new BmsDataModel();
+            faultModel.Current = -12.0;
+            faultModel.ProtSystemFault = true;
+            faultModel.ProtHighTemp = true;
+            MasterPollRequest req0 = codec.BuildPollRequest(1, 0, PollProfile.Full);
+            byte[] faultResp = InvokeSlaveQuery(slave, req0.FrameBytes, faultModel, 1);
+            MasterTelemetrySnapshot faultSnap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req0, faultResp, faultResp.Length, faultSnap).Success, "Shengyang fault response decoded");
+            AssertEqual("true", faultSnap.ExtraFields["TempSensorFault"], "Shengyang 0x1007 Bit1 TempSensorFault == true");
+            AssertEqual("false", faultSnap.ExtraFields["Charging"], "Shengyang 0x1007 Bit8 Charging == false");
+            AssertEqual("true", faultSnap.ExtraFields["Discharging"], "Shengyang 0x1007 Bit9 Discharging == true");
+
+            // 0xFFFF sentinel handling: 0x1000=0xFFFF filtered (Voltage preserved), 0x1001=0xFFFF decoded as -0.01A
+            ushort[] sentinelRegs = new ushort[23];
+            sentinelRegs[0] = 0xFFFF; // 0x1000 unsigned invalid sentinel
+            sentinelRegs[1] = 0xFFFF; // 0x1001 signed -0.01A
+            sentinelRegs[8] = 760;    // 0x1008 SOC 76.0%
+            FakeLoopbackTransport sentinelTransport = new FakeLoopbackTransport();
+            sentinelTransport.ResponseHandler = delegate(byte[] tx)
+            {
+                return new List<ScheduledChunk> { new ScheduledChunk(1, BuildStandardModbusReadResponse(1, 0x04, sentinelRegs)) };
+            };
+            PollTransaction sentinelTx = engine.ExecuteTransaction(sentinelTransport, codec, req0);
+            AssertEqual(PollTransactionStatus.Completed, sentinelTx.Status, "Shengyang 0xFFFF sentinel frame Completed");
+            MasterTelemetrySnapshot sentinelSnap = engine.GetSnapshotCopy();
+            AssertDoubleEqual(52.80, sentinelSnap.Voltage.Value, 0.01, "Shengyang unsigned 0x1000=0xFFFF filtered (Voltage not 655.35V)");
+            AssertTrue(sentinelSnap.ExtraFields["InvalidSentinelRegs"].Contains("0x1000"), "InvalidSentinelRegs contains 0x1000");
+            AssertDoubleEqual(-0.01, sentinelSnap.Current.Value, 0.0001, "Shengyang signed 0x1001=0xFFFF decoded as -0.01A");
+            AssertTrue(sentinelSnap.ExtraFields["SignedSentinelCollision"].Contains("0x1001"), "SignedSentinelCollision contains 0x1001");
+
+            // Dynamic 0x11 response: short model "SY-LFP" (6B) + '*' + SW [0x02, 0x2A] + '*' + HW [0x01, 0x05] + '*' + 20B SN + '*'
+            byte[] dynPayload = new byte[34];
+            byte[] modelBytes = Encoding.ASCII.GetBytes("SY-LFP");
+            Array.Copy(modelBytes, 0, dynPayload, 0, 6);
+            dynPayload[6] = 0x2A;
+            dynPayload[7] = 0x02;
+            dynPayload[8] = 0x2A; // Embedded '*' byte in SW minor version
+            dynPayload[9] = 0x2A;
+            dynPayload[10] = 0x01;
+            dynPayload[11] = 0x05;
+            dynPayload[12] = 0x2A;
+            byte[] snBytes = Encoding.ASCII.GetBytes("SN20BYTES_1234567890");
+            Array.Copy(snBytes, 0, dynPayload, 13, 20);
+            dynPayload[33] = 0x2A;
+
+            byte[] dynBody = new byte[3 + dynPayload.Length];
+            dynBody[0] = 1;
+            dynBody[1] = 0x11;
+            dynBody[2] = (byte)dynPayload.Length;
+            Array.Copy(dynPayload, 0, dynBody, 3, dynPayload.Length);
+            byte[] dynFrame = BuildModbusArbitrary(dynBody);
+
+            MasterPollRequest req1 = codec.BuildPollRequest(1, 1, PollProfile.Full);
+            MasterTelemetrySnapshot dynSnap = new MasterTelemetrySnapshot();
+            AssertTrue(codec.DecodeResponse(req1, dynFrame, dynFrame.Length, dynSnap).Success, "Shengyang dynamic 0x11 decoded");
+            AssertEqual("SY-LFP", dynSnap.BatteryModel, "Shengyang dynamic 0x11 BatteryModel");
+            AssertEqual("V2.2A", dynSnap.FirmwareVersion, "Shengyang dynamic 0x11 SW with embedded 0x2A");
+            AssertEqual("V1.05", dynSnap.HardwareVersion, "Shengyang dynamic 0x11 HardwareVersion");
+            AssertEqual("SN20BYTES_1234567890", dynSnap.SerialNumber, "Shengyang dynamic 0x11 20B SN");
+        }
+
+        private static void Suite4_ModbusFourCodecs_DefaultRouting_And_ZeroFakeDefaults()
+        {
+            // 1. Default codec routing via MasterPollingEngine.CreateDefaultCodec
+            IMasterProtocolCodec cvteCodec = MasterPollingEngine.CreateDefaultCodec(new CvteModbusHandler());
+            IMasterProtocolCodec growattCodec = MasterPollingEngine.CreateDefaultCodec(new GrowattModbusHandler());
+            IMasterProtocolCodec voltronicCodec = MasterPollingEngine.CreateDefaultCodec(new VoltronicModbusHandler());
+            IMasterProtocolCodec shengyangCodec = MasterPollingEngine.CreateDefaultCodec(new LibModbusHandler());
+            IMasterProtocolCodec pylonCodec = MasterPollingEngine.CreateDefaultCodec(new PylontechAsciiHandler());
+            IMasterProtocolCodec jbdCodec = MasterPollingEngine.CreateDefaultCodec(new JbdBinaryHandler());
+
+            AssertTrue(cvteCodec is CvteMasterCodec, "CvteModbusHandler -> CvteMasterCodec");
+            AssertTrue(growattCodec is GrowattMasterCodec, "GrowattModbusHandler -> GrowattMasterCodec");
+            AssertTrue(voltronicCodec is VoltronicMasterCodec, "VoltronicModbusHandler -> VoltronicMasterCodec");
+            AssertTrue(shengyangCodec is ShengyangMasterCodec, "LibModbusHandler -> ShengyangMasterCodec");
+            AssertTrue(pylonCodec is LegacyHandlerMasterCodec, "PylontechAsciiHandler -> LegacyHandlerMasterCodec");
+            AssertTrue(jbdCodec is LegacyHandlerMasterCodec, "JbdBinaryHandler -> LegacyHandlerMasterCodec");
+
+            // 2. All scan candidate IDs for the 4 Modbus codecs must be <= 15
+            IMasterProtocolCodec[] fourCodecs = new IMasterProtocolCodec[] { cvteCodec, growattCodec, voltronicCodec, shengyangCodec };
+            for (int c = 0; c < fourCodecs.Length; c++)
+            {
+                byte[] ids = fourCodecs[c].GetScanAddressCandidates();
+                AssertTrue(ids != null && ids.Length >= 15, fourCodecs[c].ProtocolName + " has scan candidates");
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    AssertTrue(ids[i] <= 15, fourCodecs[c].ProtocolName + " scan candidate <= 15 (got " + ids[i] + ")");
+                }
+            }
+
+            // 3. Zero fake defaults on fresh and polled snapshots (unpolled fields stay HasValue == false)
+            MasterTelemetrySnapshot fresh = new MasterTelemetrySnapshot();
+            AssertFreshSnapshotEmpty(fresh);
+
+            BmsDataModel model = new BmsDataModel();
+            model.Voltage = 52.80;
+            model.Current = 10.0;
+
+            MasterPollingEngine cvteEngine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(cvteEngine, cvteCodec, new CvteModbusHandler(), model, 1, PollProfile.Full);
+            MasterTelemetrySnapshot cvteSnap = cvteEngine.GetSnapshotCopy();
+            AssertFalse(cvteSnap.CutoffVoltage.HasValue, "CVTE unpolled CutoffVoltage.HasValue == false");
+            AssertFalse(cvteSnap.MaxDischargeCurrent.HasValue, "CVTE unpolled MaxDischargeCurrent.HasValue == false");
+            AssertTrue(cvteSnap.HardwareVersion == null, "CVTE unpolled HardwareVersion == null");
+
+            MasterPollingEngine growattEngine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(growattEngine, growattCodec, new GrowattModbusHandler(), model, 1, PollProfile.Full);
+            MasterTelemetrySnapshot growattSnap = growattEngine.GetSnapshotCopy();
+            AssertFalse(growattSnap.CutoffVoltage.HasValue, "Growatt unpolled CutoffVoltage.HasValue == false");
+            AssertTrue(growattSnap.TemperaturesC == null, "Growatt unpolled TemperaturesC == null");
+
+            MasterPollingEngine voltronicEngine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(voltronicEngine, voltronicCodec, new VoltronicModbusHandler(), model, 1, PollProfile.Full);
+            MasterTelemetrySnapshot voltronicSnap = voltronicEngine.GetSnapshotCopy();
+            AssertFalse(voltronicSnap.SOH.HasValue, "Voltronic unpolled SOH.HasValue == false");
+            AssertFalse(voltronicSnap.RemainingCapacity.HasValue, "Voltronic unpolled RemainingCapacity.HasValue == false");
+            AssertFalse(voltronicSnap.CycleCount.HasValue, "Voltronic unpolled CycleCount.HasValue == false");
+            AssertTrue(voltronicSnap.SerialNumber == null, "Voltronic unpolled SerialNumber == null");
+
+            MasterPollingEngine syEngine = new MasterPollingEngine();
+            RunPollPhasesThroughSlave(syEngine, shengyangCodec, new LibModbusHandler(), model, 1, PollProfile.Full);
+            MasterTelemetrySnapshot sySnap = syEngine.GetSnapshotCopy();
+            AssertFalse(sySnap.CutoffVoltage.HasValue, "Shengyang unpolled CutoffVoltage.HasValue == false");
+            AssertFalse(sySnap.MaxDischargeCurrent.HasValue, "Shengyang unpolled MaxDischargeCurrent.HasValue == false");
+            AssertFalse(sySnap.CellCount.HasValue, "Shengyang unpolled CellCount.HasValue == false");
+            AssertTrue(sySnap.CellVoltagesMv == null, "Shengyang unpolled CellVoltagesMv == null");
         }
     }
 }

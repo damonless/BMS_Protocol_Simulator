@@ -22,8 +22,8 @@ artifact: single-file BMS_Protocol_Simulator.exe (< 500 KB)
 | **C3a** | P1 | 从机 Modbus 三协议 PDF 合规修复（CVTE / Growatt / Voltronic，严守 H5–H8） | `D-S01..S13` | Done | ~450L | Suite 1+3 通过 | `a8dd029` |
 | **C3b** | P1 | 从机 Pylontech V3.6 / Shengyang / JBD 合规修复（含 JBD `0xFB` P0 反转修复） | `D-S14..S20` | Done | ~420L | Suite 1+3 通过 | `83c9590` |
 | **C4** | P1 | 从机 UI 校验 / 联锁 / 全清恢复 / 压差自动档 / 主从参数物理隔离前置 | `D-C05, C06, C10(UI)` | Done | ~280L | **Gate 2 从机零缺陷** | `05bf5f3` |
-| **C5** | P2 | `_masterSnapshot` 隔离 + `ISerialTransport` + 主机事务与 4 维时延引擎 | `D-H01..H04(核心)` | Done | ~950L (2文件) | Suite 4 通过 | *本次提交* |
-| **C6a** | P2 | 主机上下文解码重构（CVTE / Growatt / Voltronic / Shengyang 全字段） | `D-H07, H09..H11` | Pending | ~500L | Suite 1+3 通过 | — |
+| **C5** | P2 | `_masterSnapshot` 隔离 + `ISerialTransport` + 主机事务与 4 维时延引擎 | `D-H01..H04(核心)` | Done | ~950L (2文件) | Suite 4 通过 | `a437674` |
+| **C6a** | P2 | 主机上下文解码重构（CVTE / Growatt / Voltronic / Shengyang 全字段） | `D-H07, H09..H11` | Done | ~500L | Suite 1+3 通过 | *本次提交* |
 | **C6b** | P2 | 主机上下文解码重构（Pylontech V3.6 / JBD 全字段）+ 智能从机扫描器 | `D-H04..H06, H08` | Pending | ~500L | Suite 1+3 通过 | — |
 | **C7** | P2 | 拆出并重构 `ProtocolDissector`（消除协议劫持、注入上下文、全展开 Pylon/位域） | `D-H12` | Pending | ~900L (2文件) | Suite 5 通过 | — |
 | **C8** | P2 | 50ms 合并 UI 刷新 + 右侧 3-Tab 全量看板 + MD/CSV/JSON 固件对照报告导出 | `D-H03(UI), D-H13` | Pending | ~950L (2文件) | **Gate 3 主机升级完备** | — |

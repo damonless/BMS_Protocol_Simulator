@@ -17,7 +17,7 @@ if exist "%~dp0app.ico" (
     set ICON_FLAG=/win32icon:"%~dp0app.ico"
 )
 
-%CSC% /target:winexe /platform:anycpu /optimize+ %ICON_FLAG% /out:"%~dp0BMS_Protocol_Simulator.exe" "%~dp0BmsDataModel.cs" "%~dp0ParameterValidator.cs" "%~dp0BmsProtocols.cs" "%~dp0MasterCaptureModels.cs" "%~dp0MasterPollingEngine.cs" "%~dp0SerialCommManager.cs" "%~dp0MainForm.cs"
+%CSC% /target:winexe /platform:anycpu /optimize+ %ICON_FLAG% /out:"%~dp0BMS_Protocol_Simulator.exe" "%~dp0BmsDataModel.cs" "%~dp0ParameterValidator.cs" "%~dp0BmsProtocols.cs" "%~dp0MasterCaptureModels.cs" "%~dp0MasterPollingEngine.cs" "%~dp0MasterModbusCodecs.cs" "%~dp0SerialCommManager.cs" "%~dp0MainForm.cs"
 set BUILD_ERR=%ERRORLEVEL%
 
 if %BUILD_ERR% equ 0 (
