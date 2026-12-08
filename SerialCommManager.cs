@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO.Ports;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Diagnostics;
 using System.Text;
@@ -29,10 +30,12 @@ namespace BMS_Protocol_Simulator
     {
         public DetectedProtocolType Protocol { get; private set; }
         public InverterModel Model { get; private set; }
-        public AutoAdaptEventArgs(DetectedProtocolType protocol, InverterModel model)
+        public int ProtocolVersion { get; private set; }
+        public AutoAdaptEventArgs(DetectedProtocolType protocol, InverterModel model, int protocolVersion = 0)
         {
             Protocol = protocol;
             Model = model;
+            ProtocolVersion = protocolVersion;
         }
     }
 
@@ -82,46 +85,181 @@ namespace BMS_Protocol_Simulator
             }
         }
 
+        [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+        private static extern uint TimeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+        private static extern uint TimeEndPeriod(uint uPeriod);
+
+        private const int JbdCallbackWaitMs = 8;
+
+        private sealed class PendingSlaveTx
+        {
+            public byte[] TxBytes;
+            public string DecodedInfo;
+            public Stopwatch RespTimer;
+            public long DueElapsedMs;
+            public bool CorruptChecksum;
+        }
+
         private volatile SerialPort _port;
         private Thread _workerThread;
         private volatile bool _isRunning = false;
-        private int _sessionId = 0;
+        private volatile int _sessionId = 0;
         private readonly object _lifecycleLock = new object();
+        private readonly object _protocolLock = new object();
+        private int _protocolVersion = 0;
 
         private volatile bool _singlePollRequested = false;
         private volatile bool _scanRequested = false;
         private volatile bool _cancelScanRequested = false;
         private volatile bool _contextResetRequested = false;
-        public bool WasScanCancelled { get; private set; }
-        public bool WasScanAbortedByDisconnect { get; private set; }
-        public string CurrentPortName { get; private set; }
+
+        private volatile bool _wasScanCancelled = false;
+        private volatile bool _wasScanAbortedByDisconnect = false;
+        private volatile string _currentPortName;
+        private volatile IBmsProtocolHandler _protocolHandler;
+        private volatile WorkMode _currentWorkMode = WorkMode.SlaveSimulator;
+        private volatile bool _replyAllIds = true;
+        private volatile int _specificId = 1;
+        private volatile bool _autoAdaptEnabled = false;
+        private volatile bool _simulateSilence = false;
+        private volatile bool _simulateCorruptChecksum = false;
+        private volatile int _extraResponseDelayMs = 0;
+        private volatile byte _targetSlaveId = 1;
+        private volatile int _pollIntervalMs = 500;
+        private volatile bool _isPollingPaused = false;
+        private volatile bool _isBmsLost = false;
+
+        private long _rxCount = 0;
+        private long _txCount = 0;
+        private long _errorCount = 0;
+        private long _lastResponseTimeMs = 0;
+
+        public bool WasScanCancelled
+        {
+            get { return _wasScanCancelled; }
+            private set { _wasScanCancelled = value; }
+        }
+        public bool WasScanAbortedByDisconnect
+        {
+            get { return _wasScanAbortedByDisconnect; }
+            private set { _wasScanAbortedByDisconnect = value; }
+        }
+        public string CurrentPortName
+        {
+            get { return _currentPortName; }
+            private set { _currentPortName = value; }
+        }
 
         public BmsDataModel Model { get; private set; }
-        public IBmsProtocolHandler ProtocolHandler { get; set; }
-        public WorkMode CurrentWorkMode { get; set; }
-        public bool ReplyAllIds { get; set; }
-        public int SpecificId { get; set; }
+        public int ProtocolVersion
+        {
+            get { return Interlocked.CompareExchange(ref _protocolVersion, 0, 0); }
+        }
+        public IBmsProtocolHandler ProtocolHandler
+        {
+            get { return _protocolHandler; }
+            set
+            {
+                lock (_protocolLock)
+                {
+                    _protocolHandler = value;
+                    Interlocked.Increment(ref _protocolVersion);
+                }
+            }
+        }
+        public WorkMode CurrentWorkMode
+        {
+            get { return _currentWorkMode; }
+            set { _currentWorkMode = value; }
+        }
+        public bool ReplyAllIds
+        {
+            get { return _replyAllIds; }
+            set { _replyAllIds = value; }
+        }
+        public int SpecificId
+        {
+            get { return _specificId; }
+            set { _specificId = value; }
+        }
 
         // ── 智能协议识别与自适应 ──
         public InverterDetector Detector { get; private set; }
-        public bool AutoAdaptEnabled { get; set; }
+        public bool AutoAdaptEnabled
+        {
+            get { return _autoAdaptEnabled; }
+            set
+            {
+                _autoAdaptEnabled = value;
+                if (!value)
+                {
+                    Interlocked.Increment(ref _protocolVersion);
+                }
+            }
+        }
 
         // ── 从机模式：通信层故障注入参数 ──
-        public bool SimulateSilence { get; set; }
-        public bool SimulateCorruptChecksum { get; set; }
-        public int ExtraResponseDelayMs { get; set; }
+        public bool SimulateSilence
+        {
+            get { return _simulateSilence; }
+            set { _simulateSilence = value; }
+        }
+        public bool SimulateCorruptChecksum
+        {
+            get { return _simulateCorruptChecksum; }
+            set { _simulateCorruptChecksum = value; }
+        }
+        public int ExtraResponseDelayMs
+        {
+            get { return _extraResponseDelayMs; }
+            set { _extraResponseDelayMs = value; }
+        }
 
         // ── 主机模式可控参数 ──
-        public byte TargetSlaveId { get; set; }
-        public int PollIntervalMs { get; set; }
-        public bool IsPollingPaused { get; set; }
-        public bool IsBmsLost { get; private set; }
-        public long LastResponseTimeMs { get; private set; }
+        public byte TargetSlaveId
+        {
+            get { return _targetSlaveId; }
+            set { _targetSlaveId = value; }
+        }
+        public int PollIntervalMs
+        {
+            get { return _pollIntervalMs; }
+            set { _pollIntervalMs = value; }
+        }
+        public bool IsPollingPaused
+        {
+            get { return _isPollingPaused; }
+            set { _isPollingPaused = value; }
+        }
+        public bool IsBmsLost
+        {
+            get { return _isBmsLost; }
+            private set { _isBmsLost = value; }
+        }
+        public long LastResponseTimeMs
+        {
+            get { return Interlocked.Read(ref _lastResponseTimeMs); }
+            private set { Interlocked.Exchange(ref _lastResponseTimeMs, value); }
+        }
 
         // 统计数据
-        public long RxCount { get; private set; }
-        public long TxCount { get; private set; }
-        public long ErrorCount { get; private set; }
+        public long RxCount
+        {
+            get { return Interlocked.Read(ref _rxCount); }
+            private set { Interlocked.Exchange(ref _rxCount, value); }
+        }
+        public long TxCount
+        {
+            get { return Interlocked.Read(ref _txCount); }
+            private set { Interlocked.Exchange(ref _txCount, value); }
+        }
+        public long ErrorCount
+        {
+            get { return Interlocked.Read(ref _errorCount); }
+            private set { Interlocked.Exchange(ref _errorCount, value); }
+        }
 
         public event EventHandler<LogEventArgs> OnLogEvent;
         public event EventHandler<string> OnStatusChanged;
@@ -130,6 +268,133 @@ namespace BMS_Protocol_Simulator
         public event EventHandler<ScanProgressEventArgs> OnScanProgress;
         public event EventHandler<AutoAdaptEventArgs> OnAutoAdapted;
         public event EventHandler<PortDisconnectedEventArgs> OnPortDisconnected;
+
+        private void RaiseLogEvent(LogEventArgs args)
+        {
+            EventHandler<LogEventArgs> handler = OnLogEvent;
+            if (handler != null)
+            {
+                try { handler(this, args); } catch { }
+            }
+        }
+
+        private void RaiseStatusChanged(string msg)
+        {
+            EventHandler<string> handler = OnStatusChanged;
+            if (handler != null)
+            {
+                try { handler(this, msg); } catch { }
+            }
+        }
+
+        private void RaiseMasterTelemetryUpdated(BmsDataModel model)
+        {
+            EventHandler<BmsDataModel> handler = OnMasterTelemetryUpdated;
+            if (handler != null)
+            {
+                try { handler(this, model); } catch { }
+            }
+        }
+
+        private void RaiseScanPacksCompleted(List<byte> foundPacks)
+        {
+            EventHandler<List<byte>> handler = OnScanPacksCompleted;
+            if (handler != null)
+            {
+                try { handler(this, foundPacks); } catch { }
+            }
+        }
+
+        private void RaiseScanProgress(ScanProgressEventArgs args)
+        {
+            EventHandler<ScanProgressEventArgs> handler = OnScanProgress;
+            if (handler != null)
+            {
+                try { handler(this, args); } catch { }
+            }
+        }
+
+        private void RaiseAutoAdapted(AutoAdaptEventArgs args)
+        {
+            EventHandler<AutoAdaptEventArgs> handler = OnAutoAdapted;
+            if (handler != null)
+            {
+                try { handler(this, args); } catch { }
+            }
+        }
+
+        private void RaisePortDisconnected(PortDisconnectedEventArgs args)
+        {
+            EventHandler<PortDisconnectedEventArgs> handler = OnPortDisconnected;
+            if (handler != null)
+            {
+                try { handler(this, args); } catch { }
+            }
+        }
+
+        public void SetProtocolHandlerManual(IBmsProtocolHandler handler)
+        {
+            lock (_protocolLock)
+            {
+                _protocolHandler = handler;
+                Interlocked.Increment(ref _protocolVersion);
+                if (Detector != null) Detector.Reset();
+                _contextResetRequested = true;
+            }
+        }
+
+        internal static bool BeginHighResTimer()
+        {
+            try { return TimeBeginPeriod(1) == 0; } catch { return false; }
+        }
+
+        internal static void EndHighResTimer(bool active)
+        {
+            if (!active) return;
+            try { TimeEndPeriod(1); } catch { }
+        }
+
+        internal static void WaitAccurateDelayMs(int delayMs, Func<bool> shouldContinue)
+        {
+            if (delayMs <= 0) return;
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < delayMs)
+            {
+                if (shouldContinue != null && !shouldContinue()) break;
+                long remaining = delayMs - sw.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                if (remaining > 2)
+                {
+                    Thread.Sleep((int)Math.Min(10, remaining - 1));
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+        }
+
+        internal static string FormatLineConfig(int dataBits, Parity parity, StopBits stopBits)
+        {
+            string p;
+            switch (parity)
+            {
+                case Parity.Odd: p = "O"; break;
+                case Parity.Even: p = "E"; break;
+                case Parity.Mark: p = "M"; break;
+                case Parity.Space: p = "S"; break;
+                default: p = "N"; break;
+            }
+            string s;
+            switch (stopBits)
+            {
+                case StopBits.OnePointFive: s = "1.5"; break;
+                case StopBits.Two: s = "2"; break;
+                case StopBits.None: s = "0"; break;
+                default: s = "1"; break;
+            }
+            return string.Format("{0}-{1}-{2}", dataBits, p, s);
+        }
 
         public bool IsRunning
         {
@@ -213,6 +478,8 @@ namespace BMS_Protocol_Simulator
                 newPort.ReadTimeout = 50;
                 newPort.WriteTimeout = 200;
                 newPort.Open();
+                try { newPort.DiscardInBuffer(); } catch { }
+                try { newPort.DiscardOutBuffer(); } catch { }
 
                 WorkerSession session;
                 lock (_lifecycleLock)
@@ -238,16 +505,14 @@ namespace BMS_Protocol_Simulator
                     _workerThread.Start(session);
                 }
 
-                if (OnStatusChanged != null)
-                    OnStatusChanged(this, string.Format("串口 {0} 已打开 ({1} 8-N-1)", portName, baudRate));
+                RaiseStatusChanged(string.Format("串口 {0} 已打开 ({1} {2})", portName, baudRate, FormatLineConfig(dataBits, parity, stopBits)));
 
                 return true;
             }
             catch (Exception ex)
             {
                 SafeClosePortBounded(newPort, 50);
-                if (OnStatusChanged != null)
-                    OnStatusChanged(this, "打开串口失败: " + ex.Message);
+                RaiseStatusChanged("打开串口失败: " + ex.Message);
                 return false;
             }
         }
@@ -283,8 +548,8 @@ namespace BMS_Protocol_Simulator
                 try { worker.Join(120); } catch { }
             }
 
-            if (notifyStatus && wasRunning && OnStatusChanged != null)
-                OnStatusChanged(this, "串口已关闭");
+            if (notifyStatus && wasRunning)
+                RaiseStatusChanged("串口已关闭");
         }
 
         public void NotifyContextReset()
@@ -318,10 +583,8 @@ namespace BMS_Protocol_Simulator
                 ? string.Format("串口 {0} 已拔出或失去连接", portName ?? "")
                 : reason;
 
-            if (OnStatusChanged != null)
-                OnStatusChanged(this, "⚠️ " + msg);
-            if (OnPortDisconnected != null)
-                OnPortDisconnected(this, new PortDisconnectedEventArgs(sid, portName, msg));
+            RaiseStatusChanged("⚠️ " + msg);
+            RaisePortDisconnected(new PortDisconnectedEventArgs(sid, portName, msg));
         }
 
         private void HandleUnexpectedDisconnect(WorkerSession session, string reason)
@@ -340,10 +603,8 @@ namespace BMS_Protocol_Simulator
 
             SafeClosePortBounded(session.Port, 0);
 
-            if (OnStatusChanged != null)
-                OnStatusChanged(this, "⚠️ " + reason);
-            if (OnPortDisconnected != null)
-                OnPortDisconnected(this, new PortDisconnectedEventArgs(session.SessionId, session.PortName, reason));
+            RaiseStatusChanged("⚠️ " + reason);
+            RaisePortDisconnected(new PortDisconnectedEventArgs(session.SessionId, session.PortName, reason));
         }
 
         private bool IsSessionActive(WorkerSession session)
@@ -417,7 +678,7 @@ namespace BMS_Protocol_Simulator
             }
             catch (TimeoutException)
             {
-                ErrorCount++;
+                Interlocked.Increment(ref _errorCount);
                 return false;
             }
             catch (Exception ex)
@@ -490,8 +751,7 @@ namespace BMS_Protocol_Simulator
         private static bool IsValidPylonCandidate(byte[] buf, int soiIndex, int totalLen)
         {
             if (soiIndex < 0 || soiIndex >= totalLen || buf[soiIndex] != (byte)'~') return false;
-            int checkEnd = Math.Min(totalLen, soiIndex + 64);
-            for (int i = soiIndex + 1; i < checkEnd; i++)
+            for (int i = soiIndex + 1; i < totalLen; i++)
             {
                 byte b = buf[i];
                 if (b == 0x0D)
@@ -504,6 +764,11 @@ namespace BMS_Protocol_Simulator
                 }
             }
             return true;
+        }
+
+        private static bool IsIncompleteJbdCandidate(byte[] buf, int totalLen)
+        {
+            return totalLen > 0 && buf[0] == 0xDD && (totalLen == 1 || buf[1] == 0xA5 || buf[1] == 0x5A);
         }
 
         private static void ShiftBuffer(byte[] buf, ref int totalLen, int consumeCount)
@@ -536,16 +801,31 @@ namespace BMS_Protocol_Simulator
                 }
             }
 
-            // 2. 查找合法的 Modbus RTU 查询帧 (8 字节 0x03/0x04 或 4 字节 0x11 读设备信息)
+            // 2. 查找合法的 Modbus RTU 查询帧 (8 字节 0x03/0x04/0x06、变长 0x10 或 4 字节 0x11 读设备信息)
             int mbIdx = -1;
             int mbFrameLen = 0;
             for (int i = 0; i < rxLen; i++)
             {
-                if (i <= rxLen - 8 && (rxBuf[i + 1] == 0x03 || rxBuf[i + 1] == 0x04) && ModbusCrc.Check(rxBuf, 8, i))
+                if (i <= rxLen - 8 && (rxBuf[i + 1] == 0x03 || rxBuf[i + 1] == 0x04 || rxBuf[i + 1] == 0x06) && ModbusCrc.Check(rxBuf, 8, i))
                 {
                     mbIdx = i;
                     mbFrameLen = 8;
                     break;
+                }
+                if (i <= rxLen - 9 && rxBuf[i + 1] == 0x10)
+                {
+                    int qty = (rxBuf[i + 4] << 8) | rxBuf[i + 5];
+                    int byteCount = rxBuf[i + 6];
+                    if (qty >= 1 && qty <= 123 && byteCount == qty * 2)
+                    {
+                        int candidateLen = 9 + byteCount;
+                        if (i + candidateLen <= rxLen && ModbusCrc.Check(rxBuf, candidateLen, i))
+                        {
+                            mbIdx = i;
+                            mbFrameLen = candidateLen;
+                            break;
+                        }
+                    }
                 }
                 if (i <= rxLen - 4 && rxBuf[i] <= 15 && rxBuf[i + 1] == 0x11 && ModbusCrc.Check(rxBuf, 4, i))
                 {
@@ -558,6 +838,7 @@ namespace BMS_Protocol_Simulator
             // 3. 查找合法的 JBD V12 查询帧 (0xDD 起始，0x77 结束，可带 0~4 字节透传 CALLBACK_ID)
             int jbdIdx = -1;
             int jbdFrameLen = 0;
+            bool jbdWaitingCallback = false;
             for (int i = 0; i < rxLen; i++)
             {
                 if (rxBuf[i] == 0xDD)
@@ -565,8 +846,10 @@ namespace BMS_Protocol_Simulator
                     int coreLen, cbLen;
                     if (JbdChecksum.VerifyRequest(rxBuf, i, rxLen - i, out coreLen, out cbLen))
                     {
-                        if (rxLen - i == coreLen && idleMs < 15)
+                        bool hasMoreAfterCb = (rxLen - i) > (coreLen + cbLen);
+                        if (cbLen < 4 && !hasMoreAfterCb && idleMs < JbdCallbackWaitMs)
                         {
+                            jbdWaitingCallback = true;
                             break;
                         }
                         jbdIdx = i;
@@ -619,20 +902,33 @@ namespace BMS_Protocol_Simulator
                     Array.Copy(rxBuf, 0, currentFrame, 0, frameLen);
                     ShiftBuffer(rxBuf, ref rxLen, frameLen);
                 }
-                else if (soiIndex > 0)
-                {
-                    ShiftBuffer(rxBuf, ref rxLen, soiIndex);
-                }
                 else if (idleMs >= 250)
+                {
+                    if (soiIndex == 0 || IsIncompleteJbdCandidate(rxBuf, rxLen))
+                    {
+                        ShiftBuffer(rxBuf, ref rxLen, 1);
+                        resetIdle = true;
+                    }
+                    else
+                    {
+                        currentFrame = new byte[soiIndex];
+                        Array.Copy(rxBuf, 0, currentFrame, 0, soiIndex);
+                        ShiftBuffer(rxBuf, ref rxLen, soiIndex);
+                        resetIdle = true;
+                    }
+                }
+            }
+            else if (jbdWaitingCallback)
+            {
+                return null;
+            }
+            else if (IsIncompleteJbdCandidate(rxBuf, rxLen))
+            {
+                if (idleMs >= 250)
                 {
                     ShiftBuffer(rxBuf, ref rxLen, 1);
                     resetIdle = true;
                 }
-            }
-            else if (rxLen > 0 && rxBuf[0] == 0xDD && idleMs >= 250)
-            {
-                ShiftBuffer(rxBuf, ref rxLen, 1);
-                resetIdle = true;
             }
             else if (rxLen > 0 && idleMs >= 35)
             {
@@ -820,6 +1116,107 @@ namespace BMS_Protocol_Simulator
             return null;
         }
 
+        internal static string FormatSlaveRxSummary(DetectionResult det, bool processed, string decodedInfo)
+        {
+            string rawSig = (det != null && !string.IsNullOrEmpty(det.RawSignature)) ? det.RawSignature : "";
+            if (!processed && !string.IsNullOrEmpty(decodedInfo))
+            {
+                return !string.IsNullOrEmpty(rawSig) ? (rawSig + " | " + decodedInfo) : decodedInfo;
+            }
+            return rawSig;
+        }
+
+        private bool TryApplyAutoAdapt(WorkerSession session, DetectedProtocolType detectedProtocol, int expectedVersion, out int newVersion)
+        {
+            newVersion = expectedVersion;
+            if (detectedProtocol == DetectedProtocolType.Unknown) return false;
+
+            lock (_protocolLock)
+            {
+                if (!AutoAdaptEnabled || !IsSessionActive(session) || _protocolVersion != expectedVersion)
+                {
+                    return false;
+                }
+
+                IBmsProtocolHandler nextHandler = null;
+                if (detectedProtocol == DetectedProtocolType.Growatt && !(_protocolHandler is GrowattModbusHandler))
+                    nextHandler = new GrowattModbusHandler();
+                else if (detectedProtocol == DetectedProtocolType.Voltronic && !(_protocolHandler is VoltronicModbusHandler))
+                    nextHandler = new VoltronicModbusHandler();
+                else if (detectedProtocol == DetectedProtocolType.Pylontech && !(_protocolHandler is PylontechAsciiHandler))
+                    nextHandler = new PylontechAsciiHandler();
+                else if (detectedProtocol == DetectedProtocolType.Cvte && !(_protocolHandler is CvteModbusHandler))
+                    nextHandler = new CvteModbusHandler();
+                else if (detectedProtocol == DetectedProtocolType.LibModbus && !(_protocolHandler is LibModbusHandler))
+                    nextHandler = new LibModbusHandler();
+                else if (detectedProtocol == DetectedProtocolType.Jbd && !(_protocolHandler is JbdBinaryHandler))
+                    nextHandler = new JbdBinaryHandler();
+
+                if (nextHandler == null) return false;
+
+                _protocolHandler = nextHandler;
+                newVersion = Interlocked.Increment(ref _protocolVersion);
+                return true;
+            }
+        }
+
+        private static string ApplyCorruptChecksum(byte[] txResp, string decodedInfo)
+        {
+            if (txResp != null && txResp.Length >= 4)
+            {
+                if (txResp[0] == (byte)'~')
+                {
+                    txResp[txResp.Length - 2] = (byte)(txResp[txResp.Length - 2] == (byte)'0' ? 'F' : '0');
+                }
+                else if (txResp[0] == 0xDD && txResp.Length >= 7)
+                {
+                    // JBD 响应帧: 破坏 0x77 停止位前面的校验码字节，保持 0x77 停止位完好
+                    int chkOffset = 4 + txResp[3];
+                    if (chkOffset < txResp.Length)
+                    {
+                        txResp[chkOffset] ^= 0xFF;
+                    }
+                }
+                else
+                {
+                    txResp[txResp.Length - 1] ^= 0xFF;
+                }
+            }
+            return (decodedInfo ?? "") + " [故障注入: 校验码已故意破坏]";
+        }
+
+        private bool FlushDuePendingSlaveTx(WorkerSession session, ref PendingSlaveTx pendingTx)
+        {
+            if (pendingTx == null) return true;
+            if (!IsSessionActive(session) || CurrentWorkMode != WorkMode.SlaveSimulator || SimulateSilence)
+            {
+                pendingTx = null;
+                return true;
+            }
+            if (pendingTx.RespTimer.ElapsedMilliseconds < pendingTx.DueElapsedMs)
+            {
+                return true;
+            }
+
+            PendingSlaveTx due = pendingTx;
+            pendingTx = null;
+
+            string info = due.DecodedInfo;
+            if (due.CorruptChecksum)
+            {
+                info = ApplyCorruptChecksum(due.TxBytes, info);
+            }
+
+            if (TryWritePort(session, due.TxBytes, due.TxBytes.Length))
+            {
+                due.RespTimer.Stop();
+                Interlocked.Increment(ref _txCount);
+                RaiseLogEvent(new LogEventArgs(true, due.TxBytes, info, due.RespTimer.ElapsedMilliseconds));
+                return true;
+            }
+            return IsSessionActive(session);
+        }
+
         private void WorkerLoop(object state)
         {
             WorkerSession session = state as WorkerSession;
@@ -837,271 +1234,201 @@ namespace BMS_Protocol_Simulator
             byte lastTargetId = TargetSlaveId;
             bool wasPaused = IsPollingPaused;
             bool masterPollSentSinceReset = false;
+            PendingSlaveTx pendingSlaveTx = null;
 
-            while (IsSessionActive(session))
+            bool highResActive = BeginHighResTimer();
+            try
             {
-                try
+                while (IsSessionActive(session))
                 {
-                    if (!CheckPortAlive(session))
+                    try
                     {
-                        break;
-                    }
-
-                    if (_contextResetRequested || CurrentWorkMode != lastMode ||
-                        !object.ReferenceEquals(ProtocolHandler, lastHandler) ||
-                        TargetSlaveId != lastTargetId || (wasPaused && !IsPollingPaused))
-                    {
-                        _contextResetRequested = false;
-                        lastMode = CurrentWorkMode;
-                        lastHandler = ProtocolHandler;
-                        lastTargetId = TargetSlaveId;
-                        rxLen = 0;
-                        pollPhase = 0;
-                        IsBmsLost = false;
-                        masterPollSentSinceReset = false;
-                        swLastMasterRx.Restart();
-                        swPoll.Restart();
-                        swIdle.Restart();
-                        if (!TryDiscardInBuffer(session)) break;
-                    }
-                    wasPaused = IsPollingPaused;
-
-                    if (CurrentWorkMode == WorkMode.SlaveSimulator)
-                    {
-                        // ══════════════════════════════════════════════════════════
-                        // 1. 从机模式：高速监听、智能机型协议识别与秒级响应逆变器查询
-                        // ══════════════════════════════════════════════════════════
-                        int bytesToRead;
-                        if (!TryGetBytesToRead(session, out bytesToRead)) break;
-
-                        if (bytesToRead > 0)
+                        if (!CheckPortAlive(session))
                         {
-                            int spaceLeft = rxBuf.Length - rxLen;
-                            if (spaceLeft <= 0)
-                            {
-                                ShiftBuffer(rxBuf, ref rxLen, 256);
-                                spaceLeft = rxBuf.Length - rxLen;
-                            }
-                            if (spaceLeft > 0)
-                            {
-                                int read;
-                                if (!TryReadPort(session, rxBuf, rxLen, Math.Min(bytesToRead, spaceLeft), out read)) break;
-                                if (read > 0)
-                                {
-                                    rxLen += read;
-                                    swIdle.Restart();
-                                }
-                            }
+                            break;
                         }
 
-                        // 分包解帧检测与超时处理 (外置于 bytesToRead，确保静默超时也能解出帧或清理残包)
-                        while (rxLen > 0 && IsSessionActive(session))
+                        if (_contextResetRequested || CurrentWorkMode != lastMode ||
+                            !object.ReferenceEquals(ProtocolHandler, lastHandler) ||
+                            TargetSlaveId != lastTargetId || (wasPaused && !IsPollingPaused))
                         {
-                            bool resetSlaveIdle;
-                            byte[] currentFrame = TryExtractSlaveFrame(rxBuf, ref rxLen, swIdle.ElapsedMilliseconds, out resetSlaveIdle);
-                            if (resetSlaveIdle)
+                            _contextResetRequested = false;
+                            lastMode = CurrentWorkMode;
+                            lastHandler = ProtocolHandler;
+                            lastTargetId = TargetSlaveId;
+                            rxLen = 0;
+                            pollPhase = 0;
+                            pendingSlaveTx = null;
+                            IsBmsLost = false;
+                            masterPollSentSinceReset = false;
+                            swLastMasterRx.Restart();
+                            swPoll.Restart();
+                            swIdle.Restart();
+                            if (!TryDiscardInBuffer(session)) break;
+                        }
+                        wasPaused = IsPollingPaused;
+
+                        if (CurrentWorkMode == WorkMode.SlaveSimulator)
+                        {
+                            if (!FlushDuePendingSlaveTx(session, ref pendingSlaveTx)) break;
+
+                            // ══════════════════════════════════════════════════════════
+                            // 1. 从机模式：高速监听、智能机型协议识别与秒级响应逆变器查询
+                            // ══════════════════════════════════════════════════════════
+                            int bytesToRead;
+                            if (!TryGetBytesToRead(session, out bytesToRead)) break;
+
+                            if (bytesToRead > 0)
                             {
-                                swIdle.Restart();
-                            }
-
-                            if (currentFrame == null)
-                            {
-                                if (rxLen >= 800)
+                                int spaceLeft = rxBuf.Length - rxLen;
+                                if (spaceLeft <= 0)
                                 {
-                                    ShiftBuffer(rxBuf, ref rxLen, 400);
+                                    ShiftBuffer(rxBuf, ref rxLen, 256);
+                                    spaceLeft = rxBuf.Length - rxLen;
                                 }
-                                break;
-                            }
-
-                            RxCount++;
-                            Stopwatch swResp = Stopwatch.StartNew();
-
-                            // ── 智能机型与协议识别 ──
-                            DetectionResult det = Detector.InspectFrame(currentFrame, 0, currentFrame.Length);
-
-                            // ── 智能自适应切换 (若开启自适应且检测到已知协议，在首帧应答前同步完成切换) ──
-                            if (AutoAdaptEnabled && det != null && det.Protocol != DetectedProtocolType.Unknown)
-                            {
-                                bool needSwitch = false;
-                                if (det.Protocol == DetectedProtocolType.Growatt && !(ProtocolHandler is GrowattModbusHandler))
+                                if (spaceLeft > 0)
                                 {
-                                    ProtocolHandler = new GrowattModbusHandler();
-                                    needSwitch = true;
-                                }
-                                else if (det.Protocol == DetectedProtocolType.Voltronic && !(ProtocolHandler is VoltronicModbusHandler))
-                                {
-                                    ProtocolHandler = new VoltronicModbusHandler();
-                                    needSwitch = true;
-                                }
-                                else if (det.Protocol == DetectedProtocolType.Pylontech && !(ProtocolHandler is PylontechAsciiHandler))
-                                {
-                                    ProtocolHandler = new PylontechAsciiHandler();
-                                    needSwitch = true;
-                                }
-                                else if (det.Protocol == DetectedProtocolType.Cvte && !(ProtocolHandler is CvteModbusHandler))
-                                {
-                                    ProtocolHandler = new CvteModbusHandler();
-                                    needSwitch = true;
-                                }
-                                else if (det.Protocol == DetectedProtocolType.LibModbus && !(ProtocolHandler is LibModbusHandler))
-                                {
-                                    ProtocolHandler = new LibModbusHandler();
-                                    needSwitch = true;
-                                }
-                                else if (det.Protocol == DetectedProtocolType.Jbd && !(ProtocolHandler is JbdBinaryHandler))
-                                {
-                                    ProtocolHandler = new JbdBinaryHandler();
-                                    needSwitch = true;
-                                }
-                                if (needSwitch)
-                                {
-                                    lastHandler = ProtocolHandler;
-                                    if (OnAutoAdapted != null)
+                                    int read;
+                                    if (!TryReadPort(session, rxBuf, rxLen, Math.Min(bytesToRead, spaceLeft), out read)) break;
+                                    if (read > 0)
                                     {
-                                        OnAutoAdapted(this, new AutoAdaptEventArgs(det.Protocol, InverterModel.Unknown));
+                                        rxLen += read;
+                                        swIdle.Restart();
                                     }
                                 }
                             }
 
-                            IBmsProtocolHandler activeSlaveHandler = ProtocolHandler;
-                            byte[] txResp;
-                            string decodedInfo;
-                            bool processed = activeSlaveHandler.TryProcessQuery(currentFrame, currentFrame.Length, Model, ReplyAllIds, SpecificId, out txResp, out decodedInfo);
-
-                            string rxSummary = (det != null && !string.IsNullOrEmpty(det.RawSignature)) ? det.RawSignature : (!processed && !string.IsNullOrEmpty(decodedInfo) ? decodedInfo : "");
-                            if (OnLogEvent != null) OnLogEvent(this, new LogEventArgs(false, currentFrame, rxSummary));
-
-                            if (processed)
+                            // 分包解帧检测与超时处理 (外置于 bytesToRead，确保静默超时也能解出帧或清理残包)
+                            while (rxLen > 0 && IsSessionActive(session))
                             {
-                                if (SimulateSilence)
+                                bool resetSlaveIdle;
+                                byte[] currentFrame = TryExtractSlaveFrame(rxBuf, ref rxLen, swIdle.ElapsedMilliseconds, out resetSlaveIdle);
+                                if (resetSlaveIdle)
                                 {
-                                    swResp.Stop();
-                                    if (OnLogEvent != null)
-                                        OnLogEvent(this, new LogEventArgs(true, new byte[0], "[故障注入: 模拟断线静默，已抑制应答以测试逆变器失联保护]"));
+                                    swIdle.Restart();
                                 }
-                                else
-                                {
-                                    int delayMs = ExtraResponseDelayMs > 0 ? ExtraResponseDelayMs : 5;
-                                    int slept = 0;
-                                    while (slept < delayMs && IsSessionActive(session))
-                                    {
-                                        int step = Math.Min(20, delayMs - slept);
-                                        Thread.Sleep(step);
-                                        slept += step;
-                                    }
-                                    if (!IsSessionActive(session)) break;
 
-                                    if (SimulateCorruptChecksum && txResp != null && txResp.Length >= 4)
+                                if (currentFrame == null)
+                                {
+                                    if (rxLen >= 800)
                                     {
-                                        if (txResp[0] == (byte)'~')
+                                        ShiftBuffer(rxBuf, ref rxLen, 400);
+                                    }
+                                    break;
+                                }
+
+                                Interlocked.Increment(ref _rxCount);
+                                Stopwatch swResp = Stopwatch.StartNew();
+
+                                // ── 智能机型与协议识别 ──
+                                DetectionResult det = Detector.InspectFrame(currentFrame, 0, currentFrame.Length);
+
+                                // ── 智能自适应切换 (若开启自适应且检测到已知协议，在首帧应答前原子完成切换) ──
+                                int verBefore = ProtocolVersion;
+                                if (AutoAdaptEnabled && det != null && det.Protocol != DetectedProtocolType.Unknown)
+                                {
+                                    int appliedVersion;
+                                    if (TryApplyAutoAdapt(session, det.Protocol, verBefore, out appliedVersion))
+                                    {
+                                        lastHandler = ProtocolHandler;
+                                        RaiseAutoAdapted(new AutoAdaptEventArgs(det.Protocol, InverterModel.Unknown, appliedVersion));
+                                    }
+                                }
+
+                                IBmsProtocolHandler activeSlaveHandler = ProtocolHandler;
+                                byte[] txResp;
+                                string decodedInfo;
+                                bool processed = activeSlaveHandler.TryProcessQuery(currentFrame, currentFrame.Length, Model, ReplyAllIds, SpecificId, out txResp, out decodedInfo);
+
+                                string rxSummary = FormatSlaveRxSummary(det, processed, decodedInfo);
+                                RaiseLogEvent(new LogEventArgs(false, currentFrame, rxSummary));
+
+                                if (processed)
+                                {
+                                    if (SimulateSilence)
+                                    {
+                                        pendingSlaveTx = null;
+                                        swResp.Stop();
+                                        RaiseLogEvent(new LogEventArgs(true, new byte[0], "[故障注入: 模拟断线静默，已抑制应答以测试逆变器失联保护]"));
+                                    }
+                                    else
+                                    {
+                                        int extraDelay = ExtraResponseDelayMs;
+                                        if (extraDelay > 0 && txResp != null)
                                         {
-                                            txResp[txResp.Length - 2] = (byte)(txResp[txResp.Length - 2] == (byte)'0' ? 'F' : '0');
-                                        }
-                                        else if (txResp[0] == 0xDD && txResp.Length >= 7)
-                                        {
-                                            // JBD 响应帧: 破坏 0x77 停止位前面的校验码字节，保持 0x77 停止位完好
-                                            int chkOffset = 4 + txResp[3];
-                                            if (chkOffset < txResp.Length)
+                                            pendingSlaveTx = new PendingSlaveTx
                                             {
-                                                txResp[chkOffset] ^= 0xFF;
-                                            }
+                                                TxBytes = txResp,
+                                                DecodedInfo = decodedInfo,
+                                                RespTimer = swResp,
+                                                DueElapsedMs = extraDelay,
+                                                CorruptChecksum = SimulateCorruptChecksum
+                                            };
                                         }
                                         else
                                         {
-                                            txResp[txResp.Length - 1] ^= 0xFF;
-                                        }
-                                        decodedInfo = (decodedInfo ?? "") + " [故障注入: 校验码已故意破坏]";
-                                    }
+                                            WaitAccurateDelayMs(5, delegate() { return IsSessionActive(session); });
+                                            if (!IsSessionActive(session)) break;
 
-                                    if (TryWritePort(session, txResp, txResp.Length))
-                                    {
-                                        swResp.Stop();
-                                        TxCount++;
-                                        if (OnLogEvent != null) OnLogEvent(this, new LogEventArgs(true, txResp, decodedInfo, swResp.ElapsedMilliseconds));
-                                    }
-                                    else if (!IsSessionActive(session))
-                                    {
-                                        break;
+                                            if (SimulateCorruptChecksum)
+                                            {
+                                                decodedInfo = ApplyCorruptChecksum(txResp, decodedInfo);
+                                            }
+
+                                            if (txResp != null && TryWritePort(session, txResp, txResp.Length))
+                                            {
+                                                swResp.Stop();
+                                                Interlocked.Increment(ref _txCount);
+                                                RaiseLogEvent(new LogEventArgs(true, txResp, decodedInfo, swResp.ElapsedMilliseconds));
+                                            }
+                                            else if (!IsSessionActive(session))
+                                            {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            else
-                            {
-                                // 仅当非主动忽略（如其它从机地址）时才计入通信错误计数
-                                bool isIgnored = decodedInfo != null && (decodedInfo.StartsWith("[忽略]") || decodedInfo.Contains("已按单包规则忽略"));
-                                if (!isIgnored)
+                                else
                                 {
-                                    ErrorCount++;
+                                    // 仅当非主动忽略（如其它从机地址）时才计入通信错误计数
+                                    bool isIgnored = decodedInfo != null && (decodedInfo.StartsWith("[忽略]") || decodedInfo.Contains("已按单包规则忽略"));
+                                    if (!isIgnored)
+                                    {
+                                        Interlocked.Increment(ref _errorCount);
+                                    }
                                 }
+                                swIdle.Restart();
                             }
-                            swIdle.Restart();
+
+                            if (!FlushDuePendingSlaveTx(session, ref pendingSlaveTx)) break;
+                            Thread.Sleep(1);
                         }
-                        Thread.Sleep(1);
-                    }
-                    else
-                    {
-                        // ══════════════════════════════════════════════════════════
-                        // 2. 主机模式：模拟逆变器轮询电池包与下发控制
-                        // ══════════════════════════════════════════════════════════
-                        IBmsProtocolHandler masterHandler = ProtocolHandler;
-
-                        // 2.1 优先处理在线设备扫描
-                        if (_scanRequested)
+                        else
                         {
-                            _scanRequested = false;
-                            _cancelScanRequested = false;
-                            WasScanCancelled = false;
-                            WasScanAbortedByDisconnect = false;
-                            List<byte> foundPacks = new List<byte>();
+                            pendingSlaveTx = null;
+                            // ══════════════════════════════════════════════════════════
+                            // 2. 主机模式：模拟逆变器轮询电池包与下发控制
+                            // ══════════════════════════════════════════════════════════
+                            IBmsProtocolHandler masterHandler = ProtocolHandler;
 
-                            try
+                            // 2.1 优先处理在线设备扫描
+                            if (_scanRequested)
                             {
-                                if (OnStatusChanged != null) OnStatusChanged(this, "正在扫描总线在线电池包 (ID 1 ~ 15, 0)...");
-                                BmsDataModel tempScanModel = new BmsDataModel();
+                                _scanRequested = false;
+                                _cancelScanRequested = false;
+                                WasScanCancelled = false;
+                                WasScanAbortedByDisconnect = false;
+                                List<byte> foundPacks = new List<byte>();
 
-                                // 优先扫描常见地址 1 ~ 15，最后扫描 0
-                                byte[] scanList = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 };
-                                int totalSteps = scanList.Length;
-                                for (int i = 0; i < totalSteps; i++)
+                                try
                                 {
-                                    if (_cancelScanRequested || !IsSessionActive(session) || CurrentWorkMode != WorkMode.MasterPoller)
-                                    {
-                                        if (!IsSessionActive(session)) WasScanAbortedByDisconnect = true;
-                                        WasScanCancelled = true;
-                                        break;
-                                    }
+                                    RaiseStatusChanged("正在扫描总线在线电池包 (ID 1 ~ 15, 0)...");
+                                    BmsDataModel tempScanModel = new BmsDataModel();
 
-                                    byte scanId = scanList[i];
-                                    if (OnScanProgress != null)
-                                    {
-                                        OnScanProgress(this, new ScanProgressEventArgs(i, totalSteps, scanId, new List<byte>(foundPacks)));
-                                    }
-
-                                    byte[] probe = masterHandler.BuildMasterPollFrame(scanId, 0);
-                                    if (!TryDiscardInBuffer(session))
-                                    {
-                                        WasScanAbortedByDisconnect = true;
-                                        WasScanCancelled = true;
-                                        break;
-                                    }
-                                    if (!TryWritePort(session, probe, probe.Length))
-                                    {
-                                        if (!IsSessionActive(session))
-                                        {
-                                            WasScanAbortedByDisconnect = true;
-                                            WasScanCancelled = true;
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    TxCount++;
-
-                                    // 等待从机响应 (280ms 充分满足 9600 波特率长报文传输时延)
-                                    Stopwatch swProbe = Stopwatch.StartNew();
-                                    byte[] probeBuf = new byte[512];
-                                    int probeLen = 0;
-
-                                    while (swProbe.ElapsedMilliseconds < 280)
+                                    // 优先扫描常见地址 1 ~ 15，最后扫描 0
+                                    byte[] scanList = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0 };
+                                    int totalSteps = scanList.Length;
+                                    for (int i = 0; i < totalSteps; i++)
                                     {
                                         if (_cancelScanRequested || !IsSessionActive(session) || CurrentWorkMode != WorkMode.MasterPoller)
                                         {
@@ -1110,218 +1437,256 @@ namespace BMS_Protocol_Simulator
                                             break;
                                         }
 
-                                        int bRead;
-                                        if (!TryGetBytesToRead(session, out bRead))
+                                        byte scanId = scanList[i];
+                                        RaiseScanProgress(new ScanProgressEventArgs(i, totalSteps, scanId, new List<byte>(foundPacks)));
+
+                                        byte[] probe = masterHandler.BuildMasterPollFrame(scanId, 0);
+                                        if (!TryDiscardInBuffer(session))
                                         {
                                             WasScanAbortedByDisconnect = true;
                                             WasScanCancelled = true;
                                             break;
                                         }
-                                        if (bRead > 0)
+                                        if (!TryWritePort(session, probe, probe.Length))
                                         {
-                                            int space = probeBuf.Length - probeLen;
-                                            if (space <= 0)
-                                            {
-                                                ShiftBuffer(probeBuf, ref probeLen, 128);
-                                                space = probeBuf.Length - probeLen;
-                                            }
-                                            int readBytes;
-                                            if (!TryReadPort(session, probeBuf, probeLen, Math.Min(bRead, space), out readBytes))
+                                            if (!IsSessionActive(session))
                                             {
                                                 WasScanAbortedByDisconnect = true;
                                                 WasScanCancelled = true;
                                                 break;
                                             }
-                                            probeLen += readBytes;
+                                            continue;
+                                        }
+                                        Interlocked.Increment(ref _txCount);
 
-                                            if (probeLen >= 10)
+                                        // 等待从机响应 (280ms 充分满足 9600 波特率长报文传输时延)
+                                        Stopwatch swProbe = Stopwatch.StartNew();
+                                        byte[] probeBuf = new byte[512];
+                                        int probeLen = 0;
+
+                                        while (swProbe.ElapsedMilliseconds < 280)
+                                        {
+                                            if (_cancelScanRequested || !IsSessionActive(session) || CurrentWorkMode != WorkMode.MasterPoller)
                                             {
-                                                if (masterHandler is PylontechAsciiHandler)
+                                                if (!IsSessionActive(session)) WasScanAbortedByDisconnect = true;
+                                                WasScanCancelled = true;
+                                                break;
+                                            }
+
+                                            int bRead;
+                                            if (!TryGetBytesToRead(session, out bRead))
+                                            {
+                                                WasScanAbortedByDisconnect = true;
+                                                WasScanCancelled = true;
+                                                break;
+                                            }
+                                            if (bRead > 0)
+                                            {
+                                                int space = probeBuf.Length - probeLen;
+                                                if (space <= 0)
                                                 {
-                                                    int tildePos = -1;
-                                                    int crPos = -1;
-                                                    for (int p = 0; p < probeLen; p++)
+                                                    ShiftBuffer(probeBuf, ref probeLen, 128);
+                                                    space = probeBuf.Length - probeLen;
+                                                }
+                                                int readBytes;
+                                                if (!TryReadPort(session, probeBuf, probeLen, Math.Min(bRead, space), out readBytes))
+                                                {
+                                                    WasScanAbortedByDisconnect = true;
+                                                    WasScanCancelled = true;
+                                                    break;
+                                                }
+                                                probeLen += readBytes;
+
+                                                if (probeLen >= 10)
+                                                {
+                                                    if (masterHandler is PylontechAsciiHandler)
                                                     {
-                                                        if (tildePos < 0 && probeBuf[p] == (byte)'~') tildePos = p;
-                                                        if (tildePos >= 0 && probeBuf[p] == 0x0D) { crPos = p; break; }
+                                                        int tildePos = -1;
+                                                        int crPos = -1;
+                                                        for (int p = 0; p < probeLen; p++)
+                                                        {
+                                                            if (tildePos < 0 && probeBuf[p] == (byte)'~') tildePos = p;
+                                                            if (tildePos >= 0 && probeBuf[p] == 0x0D) { crPos = p; break; }
+                                                        }
+                                                        if (tildePos >= 0 && crPos > tildePos)
+                                                        {
+                                                            int sliceLen = crPos - tildePos + 1;
+                                                            byte[] slice = new byte[sliceLen];
+                                                            Array.Copy(probeBuf, tildePos, slice, 0, sliceLen);
+                                                            if (PylonChecksum.Verify(slice))
+                                                            {
+                                                                foundPacks.Add(scanId);
+                                                                Interlocked.Increment(ref _rxCount);
+                                                                break;
+                                                            }
+                                                        }
                                                     }
-                                                    if (tildePos >= 0 && crPos > tildePos)
+                                                    else
                                                     {
-                                                        int sliceLen = crPos - tildePos + 1;
-                                                        byte[] slice = new byte[sliceLen];
-                                                        Array.Copy(probeBuf, tildePos, slice, 0, sliceLen);
-                                                        if (PylonChecksum.Verify(slice))
+                                                        string dummy;
+                                                        if (masterHandler.TryDecodeMasterResponse(probeBuf, probeLen, tempScanModel, out dummy))
                                                         {
                                                             foundPacks.Add(scanId);
-                                                            RxCount++;
+                                                            Interlocked.Increment(ref _rxCount);
                                                             break;
                                                         }
                                                     }
                                                 }
-                                                else
-                                                {
-                                                    string dummy;
-                                                    if (masterHandler.TryDecodeMasterResponse(probeBuf, probeLen, tempScanModel, out dummy))
-                                                    {
-                                                        foundPacks.Add(scanId);
-                                                        RxCount++;
-                                                        break;
-                                                    }
-                                                }
                                             }
+                                            Thread.Sleep(5);
                                         }
-                                        Thread.Sleep(5);
+
+                                        if (WasScanAbortedByDisconnect || !IsSessionActive(session)) break;
+
+                                        RaiseScanProgress(new ScanProgressEventArgs(i + 1, totalSteps, scanId, new List<byte>(foundPacks)));
                                     }
-
-                                    if (WasScanAbortedByDisconnect || !IsSessionActive(session)) break;
-
-                                    if (OnScanProgress != null)
+                                }
+                                finally
+                                {
+                                    if (!IsSessionActive(session))
                                     {
-                                        OnScanProgress(this, new ScanProgressEventArgs(i + 1, totalSteps, scanId, new List<byte>(foundPacks)));
+                                        WasScanAbortedByDisconnect = true;
+                                        WasScanCancelled = true;
+                                    }
+                                    else
+                                    {
+                                        string scanSummary = foundPacks.Count > 0
+                                            ? string.Format("✓ 扫描完成，发现 {0} 个在线电池包: ID {1}", foundPacks.Count, string.Join(", ", foundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray()))
+                                            : (WasScanCancelled ? "扫描已由用户手动取消" : "⚠️ 扫描完成，未探测到在线电池包");
+                                        RaiseStatusChanged(scanSummary);
+                                    }
+                                    RaiseScanPacksCompleted(foundPacks);
+                                    rxLen = 0;
+                                    masterPollSentSinceReset = false;
+                                    swPoll.Restart();
+                                    swLastMasterRx.Restart();
+                                }
+                                if (!IsSessionActive(session)) break;
+                            }
+
+                            // 2.2 周期轮询或单步轮询下发
+                            bool shouldPoll = false;
+                            if (_singlePollRequested)
+                            {
+                                _singlePollRequested = false;
+                                shouldPoll = true;
+                            }
+                            else if (!IsPollingPaused && PollIntervalMs > 0 && swPoll.ElapsedMilliseconds >= PollIntervalMs)
+                            {
+                                shouldPoll = true;
+                            }
+
+                            if (shouldPoll)
+                            {
+                                swPoll.Restart();
+                                int phaseCount = Math.Max(1, masterHandler.MasterPollPhaseCount);
+                                pollPhase = pollPhase % phaseCount;
+                                int currentPhaseDisplay = pollPhase + 1;
+                                byte[] query = masterHandler.BuildMasterPollFrame(TargetSlaveId, pollPhase);
+                                pollPhase = (pollPhase + 1) % phaseCount;
+
+                                if (TryWritePort(session, query, query.Length))
+                                {
+                                    Interlocked.Increment(ref _txCount);
+                                    masterPollSentSinceReset = true;
+                                    RaiseLogEvent(new LogEventArgs(true, query, string.Format("[主机轮询] 发送查询 ID:{0} Phase:{1}/{2}", TargetSlaveId, currentPhaseDisplay, phaseCount)));
+                                }
+                                else if (!IsSessionActive(session))
+                                {
+                                    break;
+                                }
+                            }
+
+                            // 2.4 接收外部从机应答
+                            int bytesToRead;
+                            if (!TryGetBytesToRead(session, out bytesToRead)) break;
+
+                            if (bytesToRead > 0)
+                            {
+                                int spaceLeft = rxBuf.Length - rxLen;
+                                if (spaceLeft <= 0)
+                                {
+                                    ShiftBuffer(rxBuf, ref rxLen, 256);
+                                    spaceLeft = rxBuf.Length - rxLen;
+                                }
+                                if (spaceLeft > 0)
+                                {
+                                    int read;
+                                    if (!TryReadPort(session, rxBuf, rxLen, Math.Min(bytesToRead, spaceLeft), out read)) break;
+                                    if (read > 0)
+                                    {
+                                        rxLen += read;
+                                        swIdle.Restart();
                                     }
                                 }
                             }
-                            finally
+
+                            while (rxLen > 0 && IsSessionActive(session))
                             {
-                                if (!IsSessionActive(session))
+                                byte[] currentFrame = TryExtractMasterResponseFrame(rxBuf, ref rxLen, masterHandler, swIdle.ElapsedMilliseconds);
+                                if (currentFrame == null)
                                 {
-                                    WasScanAbortedByDisconnect = true;
-                                    WasScanCancelled = true;
+                                    if (rxLen >= 800)
+                                    {
+                                        ShiftBuffer(rxBuf, ref rxLen, 400);
+                                    }
+                                    break;
                                 }
-                                else if (OnStatusChanged != null)
+
+                                Interlocked.Increment(ref _rxCount);
+                                string decoded;
+                                if (masterHandler.TryDecodeMasterResponse(currentFrame, currentFrame.Length, Model, out decoded))
                                 {
-                                    string scanSummary = foundPacks.Count > 0
-                                        ? string.Format("✓ 扫描完成，发现 {0} 个在线电池包: ID {1}", foundPacks.Count, string.Join(", ", foundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray()))
-                                        : (WasScanCancelled ? "扫描已由用户手动取消" : "⚠️ 扫描完成，未探测到在线电池包");
-                                    OnStatusChanged(this, scanSummary);
+                                    LastResponseTimeMs = swIdle.ElapsedMilliseconds;
+                                    swLastMasterRx.Restart();
+                                    IsBmsLost = false;
+
+                                    RaiseLogEvent(new LogEventArgs(false, currentFrame, decoded));
+                                    RaiseMasterTelemetryUpdated(Model);
                                 }
-                                if (OnScanPacksCompleted != null) OnScanPacksCompleted(this, foundPacks);
-                                rxLen = 0;
-                                masterPollSentSinceReset = false;
-                                swPoll.Restart();
-                                swLastMasterRx.Restart();
-                            }
-                            if (!IsSessionActive(session)) break;
-                        }
-
-                        // 2.2 周期轮询或单步轮询下发
-                        bool shouldPoll = false;
-                        if (_singlePollRequested)
-                        {
-                            _singlePollRequested = false;
-                            shouldPoll = true;
-                        }
-                        else if (!IsPollingPaused && PollIntervalMs > 0 && swPoll.ElapsedMilliseconds >= PollIntervalMs)
-                        {
-                            shouldPoll = true;
-                        }
-
-                        if (shouldPoll)
-                        {
-                            swPoll.Restart();
-                            int phaseCount = Math.Max(1, masterHandler.MasterPollPhaseCount);
-                            pollPhase = pollPhase % phaseCount;
-                            int currentPhaseDisplay = pollPhase + 1;
-                            byte[] query = masterHandler.BuildMasterPollFrame(TargetSlaveId, pollPhase);
-                            pollPhase = (pollPhase + 1) % phaseCount;
-
-                            if (TryWritePort(session, query, query.Length))
-                            {
-                                TxCount++;
-                                masterPollSentSinceReset = true;
-                                if (OnLogEvent != null)
-                                    OnLogEvent(this, new LogEventArgs(true, query, string.Format("[主机轮询] 发送查询 ID:{0} Phase:{1}/{2}", TargetSlaveId, currentPhaseDisplay, phaseCount)));
-                            }
-                            else if (!IsSessionActive(session))
-                            {
-                                break;
-                            }
-                        }
-
-                        // 2.4 接收外部从机应答
-                        int bytesToRead;
-                        if (!TryGetBytesToRead(session, out bytesToRead)) break;
-
-                        if (bytesToRead > 0)
-                        {
-                            int spaceLeft = rxBuf.Length - rxLen;
-                            if (spaceLeft <= 0)
-                            {
-                                ShiftBuffer(rxBuf, ref rxLen, 256);
-                                spaceLeft = rxBuf.Length - rxLen;
-                            }
-                            if (spaceLeft > 0)
-                            {
-                                int read;
-                                if (!TryReadPort(session, rxBuf, rxLen, Math.Min(bytesToRead, spaceLeft), out read)) break;
-                                if (read > 0)
+                                else
                                 {
-                                    rxLen += read;
-                                    swIdle.Restart();
+                                    Interlocked.Increment(ref _errorCount);
+                                    RaiseLogEvent(new LogEventArgs(false, currentFrame, string.IsNullOrEmpty(decoded) ? "[从机校验失败或未知响应]" : decoded));
+                                }
+                                swIdle.Restart();
+                            }
+
+                            // 2.5 逆变器链路健康度诊断与 BMS 失联保护超时判定
+                            if (!IsPollingPaused && PollIntervalMs > 0 && masterPollSentSinceReset && swLastMasterRx.ElapsedMilliseconds > 3000)
+                            {
+                                if (!IsBmsLost)
+                                {
+                                    IsBmsLost = true;
+                                    RaiseStatusChanged(string.Format("⚠️ [主机模式] BMS 失联警告: 目标 ID:{0} 超过 {1:F1}s 无应答", TargetSlaveId, swLastMasterRx.ElapsedMilliseconds / 1000.0));
                                 }
                             }
+
+                            Thread.Sleep(5);
                         }
-
-                        while (rxLen > 0 && IsSessionActive(session))
-                        {
-                            byte[] currentFrame = TryExtractMasterResponseFrame(rxBuf, ref rxLen, masterHandler, swIdle.ElapsedMilliseconds);
-                            if (currentFrame == null)
-                            {
-                                if (rxLen >= 800)
-                                {
-                                    ShiftBuffer(rxBuf, ref rxLen, 400);
-                                }
-                                break;
-                            }
-
-                            RxCount++;
-                            string decoded;
-                            if (masterHandler.TryDecodeMasterResponse(currentFrame, currentFrame.Length, Model, out decoded))
-                            {
-                                LastResponseTimeMs = swIdle.ElapsedMilliseconds;
-                                swLastMasterRx.Restart();
-                                IsBmsLost = false;
-
-                                if (OnLogEvent != null) OnLogEvent(this, new LogEventArgs(false, currentFrame, decoded));
-                                if (OnMasterTelemetryUpdated != null) OnMasterTelemetryUpdated(this, Model);
-                            }
-                            else
-                            {
-                                ErrorCount++;
-                                if (OnLogEvent != null) OnLogEvent(this, new LogEventArgs(false, currentFrame, string.IsNullOrEmpty(decoded) ? "[从机校验失败或未知响应]" : decoded));
-                            }
-                            swIdle.Restart();
-                        }
-
-                        // 2.5 逆变器链路健康度诊断与 BMS 失联保护超时判定
-                        if (!IsPollingPaused && PollIntervalMs > 0 && masterPollSentSinceReset && swLastMasterRx.ElapsedMilliseconds > 3000)
-                        {
-                            if (!IsBmsLost)
-                            {
-                                IsBmsLost = true;
-                                if (OnStatusChanged != null)
-                                    OnStatusChanged(this, string.Format("⚠️ [主机模式] BMS 失联警告: 目标 ID:{0} 超过 {1:F1}s 无应答", TargetSlaveId, swLastMasterRx.ElapsedMilliseconds / 1000.0));
-                            }
-                        }
-
-                        Thread.Sleep(5);
                     }
-                }
-                catch (ThreadAbortException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    if (!IsSessionActive(session)) break;
-                    if (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is ObjectDisposedException)
+                    catch (ThreadAbortException)
                     {
-                        HandleUnexpectedDisconnect(session, string.Format("串口 {0} 通信异常断开: {1}", session.PortName, ex.Message));
                         break;
                     }
-                    ErrorCount++;
-                    Thread.Sleep(10);
+                    catch (Exception ex)
+                    {
+                        if (!IsSessionActive(session)) break;
+                        bool portClosed = (session.Port == null || !session.Port.IsOpen);
+                        if (ex is System.IO.IOException || ex is UnauthorizedAccessException ||
+                            ((ex is InvalidOperationException || ex is ObjectDisposedException) && portClosed))
+                        {
+                            HandleUnexpectedDisconnect(session, string.Format("串口 {0} 通信异常断开: {1}", session.PortName, ex.Message));
+                            break;
+                        }
+                        Interlocked.Increment(ref _errorCount);
+                        Thread.Sleep(10);
+                    }
                 }
+            }
+            finally
+            {
+                EndHighResTimer(highResActive);
             }
         }
     }

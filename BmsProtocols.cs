@@ -3216,13 +3216,35 @@ namespace BMS_Protocol_Simulator
 
     public class InverterDetector
     {
+        private DetectedProtocolType _latchedProtocol = DetectedProtocolType.Unknown;
         private InverterModel _latchedModel = InverterModel.Unknown;
         private DateTime _lastPylon60Time = DateTime.MinValue;
 
         public void Reset()
         {
+            _latchedProtocol = DetectedProtocolType.Unknown;
             _latchedModel = InverterModel.Unknown;
             _lastPylon60Time = DateTime.MinValue;
+        }
+
+        private InverterModel GetLatchedModelForProtocol(DetectedProtocolType protocol)
+        {
+            return (_latchedProtocol == protocol) ? _latchedModel : InverterModel.Unknown;
+        }
+
+        private void UpdateLatchedState(DetectedProtocolType protocol, InverterModel model)
+        {
+            if (protocol == DetectedProtocolType.Unknown) return;
+            if (_latchedProtocol != protocol)
+            {
+                _latchedProtocol = protocol;
+                _latchedModel = InverterModel.Unknown;
+                _lastPylon60Time = DateTime.MinValue;
+            }
+            if (model != InverterModel.Unknown)
+            {
+                _latchedModel = model;
+            }
         }
 
         public DetectionResult InspectFrame(byte[] buffer, int offset, int length)
@@ -3244,6 +3266,7 @@ namespace BMS_Protocol_Simulator
                 res.Model = InverterModel.Unknown;
                 res.IsSignatureConfirmed = true;
 
+                UpdateLatchedState(res.Protocol, res.Model);
                 return res;
             }
 
@@ -3264,6 +3287,7 @@ namespace BMS_Protocol_Simulator
                     res.Model = InverterModel.Unknown;
                     res.IsSignatureConfirmed = true;
 
+                    UpdateLatchedState(res.Protocol, res.Model);
                     return res;
                 }
             }
@@ -3278,7 +3302,54 @@ namespace BMS_Protocol_Simulator
                 res.Model = InverterModel.Unknown;
                 res.IsSignatureConfirmed = true;
 
+                UpdateLatchedState(res.Protocol, res.Model);
                 return res;
+            }
+
+            // 0.5 Modbus RTU 写寄存器帧识别 (0x06 单写 / 0x10 多写，含 Growatt 0x0013 握手识别)
+            if (length >= 8 && buffer[offset + 1] == 0x06 && ModbusCrc.Check(buffer, 8, offset))
+            {
+                byte slaveId = buffer[offset];
+                ushort regAddr = (ushort)((buffer[offset + 2] << 8) | buffer[offset + 3]);
+                ushort regVal = (ushort)((buffer[offset + 4] << 8) | buffer[offset + 5]);
+
+                DetectionResult res = new DetectionResult();
+                res.SlaveId = slaveId;
+                res.Timestamp = DateTime.Now;
+                res.RawSignature = string.Format("Modbus RTU 0x06 写单寄存器: 从机 ID={0}, 地址=0x{1:X4}, 值=0x{2:X4}", slaveId, regAddr, regVal);
+                res.Protocol = DetectedProtocolType.Unknown;
+                res.Model = InverterModel.Unknown;
+                res.IsSignatureConfirmed = false;
+                return res;
+            }
+
+            if (length >= 9 && buffer[offset + 1] == 0x10)
+            {
+                ushort startReg = (ushort)((buffer[offset + 2] << 8) | buffer[offset + 3]);
+                ushort qty = (ushort)((buffer[offset + 4] << 8) | buffer[offset + 5]);
+                byte byteCount = buffer[offset + 6];
+                if (qty >= 1 && qty <= 123 && byteCount == qty * 2 && length >= 9 + byteCount && ModbusCrc.Check(buffer, 9 + byteCount, offset))
+                {
+                    byte slaveId = buffer[offset];
+                    DetectionResult res = new DetectionResult();
+                    res.SlaveId = slaveId;
+                    res.Timestamp = DateTime.Now;
+                    res.RawSignature = string.Format("Modbus RTU 0x10 写多寄存器: 从机 ID={0}, 起始=0x{1:X4}, 数量={2}", slaveId, startReg, qty);
+                    if (startReg == 0x0013 && qty == 1)
+                    {
+                        res.Protocol = DetectedProtocolType.Growatt;
+                        res.Model = GetLatchedModelForProtocol(DetectedProtocolType.Growatt);
+                        res.IsSignatureConfirmed = (res.Model != InverterModel.Unknown);
+                        UpdateLatchedState(res.Protocol, res.Model);
+                    }
+                    else
+                    {
+                        res.Protocol = DetectedProtocolType.Unknown;
+                        res.Model = InverterModel.Unknown;
+                        res.IsSignatureConfirmed = false;
+                    }
+                    return res;
+                }
             }
 
             // 1. 优先尝试 Modbus RTU 校验 (8 字节标准查询: [ID, 0x03, AddrH, AddrL, LenH, LenL, CrcH, CrcL])
@@ -3308,9 +3379,9 @@ namespace BMS_Protocol_Simulator
                     res.Model = InverterModel.INV_6KU;
                     res.IsSignatureConfirmed = true;
                 }
-                else if (startReg == 0x0020 && regCount == 12)
+                else if (startReg == 0x0020 && (regCount == 12 || regCount == 13 || regCount == 14 || regCount == 23))
                 {
-                    // CVTE 6KU 保持寄存器专属轮询: 0x0020 长度 12
+                    // CVTE 6KU 保持寄存器专属轮询: 0x0020 长度 12/13/14/23
                     res.Protocol = DetectedProtocolType.Cvte;
                     res.Model = InverterModel.INV_6KU; // CVTE RS485 仅在 6KU 固件中存在
                     res.IsSignatureConfirmed = true;
@@ -3318,6 +3389,20 @@ namespace BMS_Protocol_Simulator
                 else if (startReg == 0x0040 && regCount == 12)
                 {
                     // CVTE 6KU 告警保持寄存器轮询: 0x0040 长度 12
+                    res.Protocol = DetectedProtocolType.Cvte;
+                    res.Model = InverterModel.INV_6KU;
+                    res.IsSignatureConfirmed = true;
+                }
+                else if (startReg == 0x0001 && regCount == 16)
+                {
+                    // CVTE SN 寄存器专属轮询: 0x0001 长度 16
+                    res.Protocol = DetectedProtocolType.Cvte;
+                    res.Model = InverterModel.INV_6KU;
+                    res.IsSignatureConfirmed = true;
+                }
+                else if (startReg == 0x0011 && regCount <= 3)
+                {
+                    // CVTE 厂商标识寄存器专属轮询: 0x0011 长度 <= 3
                     res.Protocol = DetectedProtocolType.Cvte;
                     res.Model = InverterModel.INV_6KU;
                     res.IsSignatureConfirmed = true;
@@ -3343,42 +3428,45 @@ namespace BMS_Protocol_Simulator
                     res.Model = InverterModel.INV_6KU;
                     res.IsSignatureConfirmed = true;
                 }
-                else if (startReg == 0x0030 && regCount == 6)
+                else if ((startReg == 0x0025 && regCount == 11) ||
+                         (startReg == 0x0030 && regCount == 6) ||
+                         (startReg == 0x0060 && regCount == 10) ||
+                         (startReg == 0x0040 && regCount == 11) ||
+                         (startReg == 0x0050 && regCount == 6))
                 {
-                    // Voltronic 第一阶段 (3KU 与 6KU 共有)
+                    // Voltronic 专属阶段轮询 (含 0x0040 len 11 与 0x0050 len 6 单体电压分段)
                     res.Protocol = DetectedProtocolType.Voltronic;
-                    res.Model = _latchedModel != InverterModel.Unknown ? _latchedModel : InverterModel.Unknown;
-                    res.IsSignatureConfirmed = (_latchedModel != InverterModel.Unknown);
+                    res.Model = GetLatchedModelForProtocol(DetectedProtocolType.Voltronic);
+                    res.IsSignatureConfirmed = (res.Model != InverterModel.Unknown);
                 }
-                else if (startReg == 0x0060 && regCount == 10)
-                {
-                    // Voltronic 第二阶段 (3KU 与 6KU 共有)
-                    res.Protocol = DetectedProtocolType.Voltronic;
-                    res.Model = _latchedModel != InverterModel.Unknown ? _latchedModel : InverterModel.Unknown;
-                    res.IsSignatureConfirmed = (_latchedModel != InverterModel.Unknown);
-                }
-                // ── B. 次级范围启发式识别 ──
-                else if ((startReg >= 0x0040 && startReg <= 0x005A) || (startReg >= 0x0065 && startReg <= 0x006E))
+                // ── B. 次级非碰撞范围启发式识别 ──
+                else if ((startReg == 0x0040 && regCount >= 12 && regCount <= 27) ||
+                         (startReg >= 0x004B && startReg <= 0x004F) ||
+                         (startReg >= 0x0056 && startReg <= 0x005A) ||
+                         (startReg >= 0x006A && startReg <= 0x006E) ||
+                         (startReg == 0x0060 && regCount >= 11 && regCount <= 15))
                 {
                     res.Protocol = DetectedProtocolType.Cvte;
                     res.Model = InverterModel.INV_6KU;
                     res.IsSignatureConfirmed = true;
                 }
-                else if (startReg == 0x0001 || (startReg >= 0x0071 && startReg <= 0x0080))
+                else if ((startReg >= 0x0077 && startReg <= 0x0080) ||
+                         (startReg >= 0x0071 && startReg <= 0x0076 && (startReg + regCount - 1) >= 0x0077))
                 {
                     res.Protocol = DetectedProtocolType.Growatt;
-                    res.Model = _latchedModel != InverterModel.Unknown ? _latchedModel : InverterModel.Unknown;
-                    res.IsSignatureConfirmed = (_latchedModel != InverterModel.Unknown);
+                    res.Model = GetLatchedModelForProtocol(DetectedProtocolType.Growatt);
+                    res.IsSignatureConfirmed = (res.Model != InverterModel.Unknown);
                 }
                 else
                 {
                     res.Protocol = DetectedProtocolType.Unknown;
                     res.Model = InverterModel.Unknown;
+                    res.IsSignatureConfirmed = false;
                 }
 
                 if (res.Protocol != DetectedProtocolType.Unknown)
                 {
-                    if (res.Model != InverterModel.Unknown) _latchedModel = res.Model;
+                    UpdateLatchedState(res.Protocol, res.Model);
                 }
 
                 return res;
@@ -3422,13 +3510,16 @@ namespace BMS_Protocol_Simulator
                         if (cid2 == "60")
                         {
                             // 6KU 专属请求: CID2 60H (协议版本查询)
+                            UpdateLatchedState(DetectedProtocolType.Pylontech, InverterModel.INV_6KU);
                             _lastPylon60Time = res.Timestamp;
                             res.Model = InverterModel.INV_6KU;
                             res.IsSignatureConfirmed = true;
                         }
                         else if (cid2 == "61" || cid2 == "62" || cid2 == "63")
                         {
-                            if (_lastPylon60Time != DateTime.MinValue && (res.Timestamp - _lastPylon60Time).TotalSeconds < 15.0)
+                            if (_latchedProtocol == DetectedProtocolType.Pylontech &&
+                                _lastPylon60Time != DateTime.MinValue &&
+                                (res.Timestamp - _lastPylon60Time).TotalSeconds < 15.0)
                             {
                                 res.Model = InverterModel.INV_6KU;
                                 res.IsSignatureConfirmed = true;
@@ -3441,7 +3532,7 @@ namespace BMS_Protocol_Simulator
                             }
                         }
 
-                        if (res.Model != InverterModel.Unknown) _latchedModel = res.Model;
+                        UpdateLatchedState(res.Protocol, res.Model);
                         return res;
                     }
                 }

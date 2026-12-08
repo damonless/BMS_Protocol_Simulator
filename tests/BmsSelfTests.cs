@@ -1,5 +1,7 @@
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.IO.Ports;
 using System.Text;
 
 namespace BMS_Protocol_Simulator
@@ -21,10 +23,15 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite1_JbdChecksum_GoldenVectors", Suite1_JbdChecksum_GoldenVectors);
             RunTest("Suite1_AllSixProtocols_SlaveSmoke", Suite1_AllSixProtocols_SlaveSmoke);
 
-            // Suite 2: Framer Baseline Seams
+            // Suite 2: Framer Baseline Seams & C2 Adversarial Tests
             RunTest("Suite2_TryExtractSlaveFrame_CleanFrames", Suite2_TryExtractSlaveFrame_CleanFrames);
             RunTest("Suite2_TryExtractSlaveFrame_IdleAndReset", Suite2_TryExtractSlaveFrame_IdleAndReset);
             RunTest("Suite2_TryExtractMasterResponseFrame_CleanFrames", Suite2_TryExtractMasterResponseFrame_CleanFrames);
+            RunTest("Suite2_TryExtractSlaveFrame_Embedded7E_FragmentedBinary", Suite2_TryExtractSlaveFrame_Embedded7E_FragmentedBinary);
+            RunTest("Suite2_TryExtractSlaveFrame_Jbd250ms_AndCallbackFragmentation", Suite2_TryExtractSlaveFrame_Jbd250ms_AndCallbackFragmentation);
+            RunTest("Suite2_TryExtractSlaveFrame_Modbus06And10_StickyFrames", Suite2_TryExtractSlaveFrame_Modbus06And10_StickyFrames);
+            RunTest("Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision", Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision);
+            RunTest("Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig", Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig);
 
             // Suite 3: BmsDataModel & INI Persistence
             RunTest("Suite3_BmsDataModel_ProfilesAndProtection", Suite3_BmsDataModel_ProfilesAndProtection);
@@ -310,6 +317,314 @@ namespace BMS_Protocol_Simulator
             len = rJbd.Length;
             ext = SerialCommManager.TryExtractMasterResponseFrame(buf, ref len, jbd, 0);
             AssertBytesEqual(rJbd, ext, "Master extract JBD");
+        }
+
+        private static byte[] BuildModbusWriteSingle(byte id, ushort regAddr, ushort value)
+        {
+            byte[] f = new byte[8];
+            f[0] = id;
+            f[1] = 0x06;
+            f[2] = (byte)(regAddr >> 8);
+            f[3] = (byte)(regAddr & 0xFF);
+            f[4] = (byte)(value >> 8);
+            f[5] = (byte)(value & 0xFF);
+            ushort crc = ModbusCrc.Calculate(f, 6);
+            f[6] = (byte)(crc >> 8);
+            f[7] = (byte)(crc & 0xFF);
+            return f;
+        }
+
+        private static byte[] BuildModbusWriteMultiple(byte id, ushort startReg, ushort[] values)
+        {
+            int qty = values.Length;
+            int byteCount = qty * 2;
+            byte[] f = new byte[9 + byteCount];
+            f[0] = id;
+            f[1] = 0x10;
+            f[2] = (byte)(startReg >> 8);
+            f[3] = (byte)(startReg & 0xFF);
+            f[4] = (byte)(qty >> 8);
+            f[5] = (byte)(qty & 0xFF);
+            f[6] = (byte)byteCount;
+            for (int i = 0; i < qty; i++)
+            {
+                f[7 + i * 2] = (byte)(values[i] >> 8);
+                f[7 + i * 2 + 1] = (byte)(values[i] & 0xFF);
+            }
+            ushort crc = ModbusCrc.Calculate(f, 7 + byteCount);
+            f[7 + byteCount] = (byte)(crc >> 8);
+            f[8 + byteCount] = (byte)(crc & 0xFF);
+            return f;
+        }
+
+        private static void Suite2_TryExtractSlaveFrame_Embedded7E_FragmentedBinary()
+        {
+            byte[] buf = new byte[1024];
+            bool resetIdle;
+
+            // 1. Fragmented Modbus 0x03 containing 0x7E (0x007E): [01 03 00 7E] arrives first
+            byte[] mb7e = BuildModbusRead(1, 0x03, 0x007E, 2);
+            Array.Copy(mb7e, 0, buf, 0, 4);
+            int len = 4;
+            byte[] ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertTrue(ext == null, "Fragmented Modbus with 0x7E waits");
+            AssertEqual(4, len, "Embedded 0x7E must not delete leading bytes at idleMs=0");
+
+            Array.Copy(mb7e, 4, buf, len, 4);
+            len += 4;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(mb7e, ext, "Completed Modbus 0x007E extracted intact");
+            AssertEqual(0, len, "Buffer empty after Modbus 0x007E");
+
+            // 2. Fragmented JBD write containing 0x7E in payload, idleMs=60 must not delete header
+            byte[] jbd7e = JbdChecksum.BuildRequest(0x5A, 0xFA, new byte[] { 0x00, 0x7E, 0x12 });
+            Array.Copy(jbd7e, 0, buf, 0, 6);
+            len = 6;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 60, out resetIdle);
+            AssertTrue(ext == null, "Fragmented JBD with 0x7E waits at idleMs=60");
+            AssertEqual(6, len, "JBD with 0x7E must not delete leading bytes at idleMs=60");
+
+            Array.Copy(jbd7e, 6, buf, len, jbd7e.Length - 6);
+            len += (jbd7e.Length - 6);
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 10, out resetIdle);
+            AssertBytesEqual(jbd7e, ext, "Completed JBD with 0x7E extracted intact");
+            AssertEqual(0, len, "Buffer empty after JBD 0x7E");
+
+            // 3. Noise '~12' followed by valid Pylon frame extracts valid frame
+            byte[] noise = Encoding.ASCII.GetBytes("~12");
+            byte[] py = BuildPylonFrame("200246610000");
+            Array.Copy(noise, 0, buf, 0, noise.Length);
+            Array.Copy(py, 0, buf, noise.Length, py.Length);
+            len = noise.Length + py.Length;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(py, ext, "Skips ~12 noise and extracts real Pylon frame");
+            AssertEqual(0, len, "Buffer empty after skipping noise + Pylon");
+
+            // 4. Dead prefix + incomplete '~' releases at idleMs >= 250 with resetIdle=true
+            byte[] deadPrefix = new byte[] { 0x12, 0x34, (byte)'~', (byte)'A', (byte)'B' };
+            Array.Copy(deadPrefix, 0, buf, 0, deadPrefix.Length);
+            len = deadPrefix.Length;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 100, out resetIdle);
+            AssertTrue(ext == null, "Dead prefix + incomplete ~ waits before 250ms");
+            AssertEqual(deadPrefix.Length, len, "Buffer intact before 250ms");
+
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 250, out resetIdle);
+            AssertBytesEqual(new byte[] { 0x12, 0x34 }, ext, "Dead prefix flushed at 250ms");
+            AssertTrue(resetIdle, "Dead prefix flush resets idle timer");
+            AssertEqual(3, len, "Remaining ~AB stays after prefix flush");
+        }
+
+        private static void Suite2_TryExtractSlaveFrame_Jbd250ms_AndCallbackFragmentation()
+        {
+            byte[] buf = new byte[1024];
+            bool resetIdle;
+
+            // 1. Slow fragmented JBD [DD A5 03 00] must survive idleMs=35, 100, 249 and extract once completed
+            byte[] jbd = JbdChecksum.BuildRequest(0xA5, 0x03, new byte[0]);
+            Array.Copy(jbd, 0, buf, 0, 4);
+            int len = 4;
+            int[] waitChecks = new int[] { 35, 100, 249 };
+            for (int i = 0; i < waitChecks.Length; i++)
+            {
+                byte[] partial = SerialCommManager.TryExtractSlaveFrame(buf, ref len, waitChecks[i], out resetIdle);
+                AssertTrue(partial == null, "JBD fragment not truncated at idleMs=" + waitChecks[i]);
+                AssertEqual(4, len, "JBD fragment length preserved at idleMs=" + waitChecks[i]);
+            }
+
+            Array.Copy(jbd, 4, buf, 4, 3);
+            len = 7;
+            byte[] ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 10, out resetIdle);
+            AssertBytesEqual(jbd, ext, "Slow JBD completed and extracted");
+            AssertEqual(0, len, "Buffer empty after slow JBD");
+
+            // At 250ms, stale incomplete JBD drops leading 0xDD and sets resetIdle=true
+            Array.Copy(jbd, 0, buf, 0, 4);
+            len = 4;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 250, out resetIdle);
+            AssertTrue(ext == null, "Stale JBD drops at 250ms");
+            AssertTrue(resetIdle, "Stale JBD sets resetIdle=true");
+            AssertEqual(3, len, "Stale JBD drops leading 0xDD");
+
+            // 2. JBD 4B CALLBACK_ID fragmentation: first 2B arrives -> waits at idleMs=3 -> remaining 2B completes at idleMs=0
+            byte[] cb = new byte[] { 0x11, 0x22, 0x33, 0x44 };
+            byte[] jbdWithCb = new byte[jbd.Length + 4];
+            Array.Copy(jbd, 0, jbdWithCb, 0, jbd.Length);
+            Array.Copy(cb, 0, jbdWithCb, jbd.Length, 4);
+
+            Array.Copy(jbdWithCb, 0, buf, 0, jbd.Length + 2);
+            len = jbd.Length + 2;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 3, out resetIdle);
+            AssertTrue(ext == null, "2B partial CALLBACK_ID waits at idleMs=3");
+
+            Array.Copy(cb, 2, buf, len, 2);
+            len += 2;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(jbdWithCb, ext, "Full 4B CALLBACK_ID extracted immediately at idleMs=0");
+            AssertEqual(0, len, "Buffer empty after 4B CALLBACK_ID");
+
+            // 3. Back-to-back JBD frames without callback extract first frame immediately at idleMs=0
+            Array.Copy(jbd, 0, buf, 0, jbd.Length);
+            Array.Copy(jbd, 0, buf, jbd.Length, jbd.Length);
+            len = jbd.Length * 2;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(jbd, ext, "Back-to-back JBD extracts first frame at idleMs=0");
+            AssertEqual(jbd.Length, len, "Second JBD frame remains in buffer");
+
+            // 4. Single JBD frame without callback: waits at idleMs=5, extracts at idleMs=8
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 5, out resetIdle);
+            AssertTrue(ext == null, "JBD without callback waits at idleMs=5");
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 8, out resetIdle);
+            AssertBytesEqual(jbd, ext, "JBD without callback extracts at idleMs=8");
+            AssertEqual(0, len, "Buffer empty after idleMs=8 JBD");
+        }
+
+        private static void Suite2_TryExtractSlaveFrame_Modbus06And10_StickyFrames()
+        {
+            byte[] buf = new byte[1024];
+            bool resetIdle;
+
+            // 1. 0x06 single write
+            byte[] wr06 = BuildModbusWriteSingle(1, 0x0010, 0x0001);
+            Array.Copy(wr06, 0, buf, 0, wr06.Length);
+            int len = wr06.Length;
+            byte[] ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(wr06, ext, "Extract Modbus 0x06");
+            AssertEqual(0, len, "Buffer empty after 0x06");
+
+            // 2. Sticky Growatt 0x10 handshake (11B) + 0x03 (8B)
+            byte[] grw10 = BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 });
+            AssertEqual(11, grw10.Length, "Growatt 0x10 handshake length 11");
+            byte[] mb03 = BuildModbusRead(1, 0x03, 0x0014, 15);
+            Array.Copy(grw10, 0, buf, 0, grw10.Length);
+            Array.Copy(mb03, 0, buf, grw10.Length, mb03.Length);
+            len = grw10.Length + mb03.Length;
+
+            byte[] ext1 = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(grw10, ext1, "Sticky 0x10+0x03 extracts 0x10 first at idleMs=0");
+            byte[] ext2 = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(mb03, ext2, "Sticky 0x10+0x03 extracts 0x03 second at idleMs=0");
+            AssertEqual(0, len, "Buffer empty after sticky 0x10+0x03");
+
+            // 3. CVTE 0x10 write to 0x00C8
+            byte[] cvte10 = BuildModbusWriteMultiple(1, 0x00C8, new ushort[] { 0x0001, 0x0002 });
+            Array.Copy(cvte10, 0, buf, 0, cvte10.Length);
+            len = cvte10.Length;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertBytesEqual(cvte10, ext, "Extract CVTE 0x10 0x00C8");
+
+            // 4. Invalid 0x10 with mismatched byteCount != qty*2 must not extract at idleMs=0
+            byte[] bad10 = (byte[])grw10.Clone();
+            bad10[6] = 0x04;
+            ushort badCrc = ModbusCrc.Calculate(bad10, 9);
+            bad10[9] = (byte)(badCrc >> 8);
+            bad10[10] = (byte)(badCrc & 0xFF);
+            Array.Copy(bad10, 0, buf, 0, bad10.Length);
+            len = bad10.Length;
+            ext = SerialCommManager.TryExtractSlaveFrame(buf, ref len, 0, out resetIdle);
+            AssertTrue(ext == null, "Mismatched byteCount 0x10 rejected at idleMs=0");
+        }
+
+        private static void Suite2_InverterDetector_CrossProtocolReset_AndNoVoltronicCollision()
+        {
+            InverterDetector det = new InverterDetector();
+
+            // 1. Voltronic 3KU latch -> switch to Growatt 0x0077 len 4 must NOT inherit INV_3KU
+            byte[] v3ku = BuildModbusRead(1, 0x03, 0x0070, 3);
+            DetectionResult r1 = det.InspectFrame(v3ku, 0, v3ku.Length);
+            AssertEqual(DetectedProtocolType.Voltronic, r1.Protocol, "Voltronic 0x0070 len 3");
+            AssertEqual(InverterModel.INV_3KU, r1.Model, "Voltronic 3KU latched");
+
+            byte[] grw77 = BuildModbusRead(1, 0x03, 0x0077, 4);
+            DetectionResult r2 = det.InspectFrame(grw77, 0, grw77.Length);
+            AssertEqual(DetectedProtocolType.Growatt, r2.Protocol, "Growatt 0x0077 len 4");
+            AssertEqual(InverterModel.Unknown, r2.Model, "Cross-protocol Growatt must not inherit Voltronic INV_3KU");
+
+            // 2. CVTE 6KU latch -> switch to Voltronic 0x0030 len 6 must NOT inherit INV_6KU
+            byte[] cvte20 = BuildModbusRead(1, 0x03, 0x0020, 12);
+            DetectionResult r3 = det.InspectFrame(cvte20, 0, cvte20.Length);
+            AssertEqual(DetectedProtocolType.Cvte, r3.Protocol, "CVTE 0x0020 len 12");
+            AssertEqual(InverterModel.INV_6KU, r3.Model, "CVTE 6KU latched");
+
+            byte[] volt30 = BuildModbusRead(1, 0x03, 0x0030, 6);
+            DetectionResult r4 = det.InspectFrame(volt30, 0, volt30.Length);
+            AssertEqual(DetectedProtocolType.Voltronic, r4.Protocol, "Voltronic 0x0030 len 6");
+            AssertEqual(InverterModel.Unknown, r4.Model, "Cross-protocol Voltronic must not inherit CVTE INV_6KU");
+
+            // 3. Voltronic 0x0040 len 11 & 0x0050 len 6 must detect as Voltronic, never CVTE
+            byte[] volt40 = BuildModbusRead(1, 0x03, 0x0040, 11);
+            DetectionResult r5 = det.InspectFrame(volt40, 0, volt40.Length);
+            AssertEqual(DetectedProtocolType.Voltronic, r5.Protocol, "Voltronic 0x0040 len 11");
+
+            byte[] volt50 = BuildModbusRead(1, 0x03, 0x0050, 6);
+            DetectionResult r6 = det.InspectFrame(volt50, 0, volt50.Length);
+            AssertEqual(DetectedProtocolType.Voltronic, r6.Protocol, "Voltronic 0x0050 len 6");
+
+            // 4. Overlapping Voltronic ranges 0x0001 len 2 / len 6 / 0x0075 len 2 must return Unknown, never Growatt
+            ushort[,] overlapChecks = new ushort[,] { { 0x0001, 2 }, { 0x0001, 6 }, { 0x0075, 2 } };
+            for (int i = 0; i < 3; i++)
+            {
+                byte[] f = BuildModbusRead(1, 0x03, overlapChecks[i, 0], overlapChecks[i, 1]);
+                DetectionResult rOv = det.InspectFrame(f, 0, f.Length);
+                AssertEqual(DetectedProtocolType.Unknown, rOv.Protocol, string.Format("Overlap 0x{0:X4} len {1} is Unknown", overlapChecks[i, 0], overlapChecks[i, 1]));
+            }
+
+            // 5. 3KU/6KU signature regression checks
+            AssertEqual(InverterModel.INV_3KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0014, 15), 0, 8).Model, "Growatt 3KU");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0001, 35), 0, 8).Model, "Growatt 6KU");
+            byte[] grwHandshake = BuildModbusWriteMultiple(1, 0x0013, new ushort[] { 0x0000 });
+            AssertEqual(DetectedProtocolType.Growatt, det.InspectFrame(grwHandshake, 0, grwHandshake.Length).Protocol, "Growatt 0x10 0x0013");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0040, 12), 0, 8).Model, "CVTE 0x0040 len 12");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0001, 16), 0, 8).Model, "CVTE 0x0001 len 16");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0070, 5), 0, 8).Model, "Voltronic 6KU 0x0070 len 5");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(BuildModbusRead(1, 0x03, 0x0026, 10), 0, 8).Model, "Voltronic 6KU 0x0026 len 10");
+
+            // 6. Pylontech 60H -> 61H latches 6KU, then cross-protocol resets 60H memory
+            byte[] py60 = BuildPylonFrame("200246600000");
+            byte[] py61 = BuildPylonFrame("200246610000");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(py60, 0, py60.Length).Model, "Pylon 60H 6KU");
+            AssertEqual(InverterModel.INV_6KU, det.InspectFrame(py61, 0, py61.Length).Model, "Pylon 61H inherits 6KU within 15s");
+            det.InspectFrame(BuildModbusRead(1, 0x03, 0x0030, 6), 0, 8);
+            AssertEqual(InverterModel.Unknown, det.InspectFrame(py61, 0, py61.Length).Model, "Pylon 61H after cross-protocol no longer inherits 6KU");
+        }
+
+        private static void Suite2_SlaveRxSummary_ProtocolVersion_DelayAndLineConfig()
+        {
+            // 1. FormatSlaveRxSummary preserves RawSignature and ignore reason
+            DetectionResult det = new DetectionResult();
+            det.RawSignature = "Modbus RTU: 从机 ID=2, 起始=0x0020, 长度=12";
+            string summary = SerialCommManager.FormatSlaveRxSummary(det, false, "收到对 ID:02 的查询 (已按单包规则忽略)");
+            AssertTrue(summary.Contains(det.RawSignature), "Summary preserves RawSignature");
+            AssertTrue(summary.Contains("已按单包规则忽略"), "Summary preserves ignore reason");
+
+            // 2. ProtocolVersion increments on SetProtocolHandlerManual and AutoAdaptEnabled=false
+            SerialCommManager mgr = new SerialCommManager(new BmsDataModel());
+            int v0 = mgr.ProtocolVersion;
+            mgr.SetProtocolHandlerManual(new GrowattModbusHandler());
+            int v1 = mgr.ProtocolVersion;
+            AssertTrue(v1 > v0, "SetProtocolHandlerManual increments ProtocolVersion");
+            mgr.AutoAdaptEnabled = true;
+            mgr.AutoAdaptEnabled = false;
+            int v2 = mgr.ProtocolVersion;
+            AssertTrue(v2 > v1, "AutoAdaptEnabled=false increments ProtocolVersion");
+
+            // 3. FormatLineConfig
+            AssertEqual("8-E-1", SerialCommManager.FormatLineConfig(8, Parity.Even, StopBits.One), "FormatLineConfig 8-E-1");
+            AssertEqual("8-N-2", SerialCommManager.FormatLineConfig(8, Parity.None, StopBits.Two), "FormatLineConfig 8-N-2");
+
+            // 4. High-res timer + WaitAccurateDelayMs(100) avoids 1.56x tick bloat
+            bool active = SerialCommManager.BeginHighResTimer();
+            try
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                SerialCommManager.WaitAccurateDelayMs(100, null);
+                sw.Stop();
+                long elapsed = sw.ElapsedMilliseconds;
+                AssertTrue(elapsed >= 90 && elapsed <= 130, "WaitAccurateDelayMs(100) elapsed=" + elapsed + "ms (expected 90..130ms)");
+            }
+            finally
+            {
+                SerialCommManager.EndHighResTimer(active);
+            }
         }
 
         private static void Suite3_BmsDataModel_ProfilesAndProtection()

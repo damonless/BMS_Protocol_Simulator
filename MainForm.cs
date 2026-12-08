@@ -179,10 +179,20 @@ namespace BMS_Protocol_Simulator
             this.Controls.Add(btnCancel);
         }
 
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || this.IsDisposed || this.Disposing || !this.IsHandleCreated) return;
+            try
+            {
+                this.BeginInvoke(action);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
         private void Comm_OnScanProgress(object sender, ScanProgressEventArgs e)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
                 pbProgress.Value = Math.Max(0, Math.Min(pbProgress.Maximum, e.CurrentStep));
@@ -192,31 +202,29 @@ namespace BMS_Protocol_Simulator
                     lblFound.Text = string.Format("已发现从机: ID {0}", string.Join(", ", e.FoundPacks.ConvertAll<string>(delegate(byte b) { return b.ToString(); }).ToArray()));
                     lblFound.ForeColor = Color.FromArgb(22, 101, 52);
                 }
-            }));
+            });
         }
 
         private void Comm_OnScanPacksCompleted(object sender, List<byte> foundPacks)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
                 _isCompleted = true;
                 this.DialogResult = DialogResult.OK;
                 this.Close();
-            }));
+            });
         }
 
         private void Comm_OnPortDisconnected(object sender, PortDisconnectedEventArgs e)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
                 _isCompleted = true;
                 this.DialogResult = DialogResult.Abort;
                 this.Close();
-            }));
+            });
         }
 
         protected override void OnShown(EventArgs e)
@@ -538,6 +546,18 @@ namespace BMS_Protocol_Simulator
         private bool _isUpdatingUi = false;
         private bool _isConfigInitialized = false;
         private bool _hasMasterTelemetryReceived = false;
+        private int _persistedProtocolIndex = 0;
+
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || this.IsDisposed || this.Disposing || !this.IsHandleCreated) return;
+            try
+            {
+                this.BeginInvoke(action);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
 
         public MainForm()
         {
@@ -2344,8 +2364,7 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnMasterTelemetryUpdated(object sender, BmsDataModel model)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
 
@@ -2354,13 +2373,12 @@ namespace BMS_Protocol_Simulator
 
                 lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (时延: {1}ms | {2:HH:mm:ss})",
                     _comm.TargetSlaveId, _comm.LastResponseTimeMs, DateTime.Now);
-            }));
+            });
         }
 
         private void Comm_OnScanPacksCompleted(object sender, List<byte> foundPacks)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
                 btnScanPacks.Enabled = true;
@@ -2393,7 +2411,7 @@ namespace BMS_Protocol_Simulator
                 {
                     MessageBox.Show("总线扫描完成，未探测到任何在线响应的电池包。\n请检查通信接线 (A/B) 与电池包供电状态！", "未发现从机", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
-            }));
+            });
         }
 
         private void ApplyProtocolHandlerByIndex(int idx)
@@ -2401,22 +2419,22 @@ namespace BMS_Protocol_Simulator
             switch (idx)
             {
                 case 0:
-                    _comm.ProtocolHandler = new CvteModbusHandler();
+                    _comm.SetProtocolHandlerManual(new CvteModbusHandler());
                     break;
                 case 1:
-                    _comm.ProtocolHandler = new GrowattModbusHandler();
+                    _comm.SetProtocolHandlerManual(new GrowattModbusHandler());
                     break;
                 case 2:
-                    _comm.ProtocolHandler = new VoltronicModbusHandler();
+                    _comm.SetProtocolHandlerManual(new VoltronicModbusHandler());
                     break;
                 case 3:
-                    _comm.ProtocolHandler = new PylontechAsciiHandler();
+                    _comm.SetProtocolHandlerManual(new PylontechAsciiHandler());
                     break;
                 case 4:
-                    _comm.ProtocolHandler = new LibModbusHandler();
+                    _comm.SetProtocolHandlerManual(new LibModbusHandler());
                     break;
                 case 5:
-                    _comm.ProtocolHandler = new JbdBinaryHandler();
+                    _comm.SetProtocolHandlerManual(new JbdBinaryHandler());
                     break;
             }
         }
@@ -2441,6 +2459,7 @@ namespace BMS_Protocol_Simulator
                 int protIdx = SimulatorDefaultsConfig.IndexFromProtocolName(cfg.Protocol);
                 if (protIdx >= 0 && protIdx < cboProtocol.Items.Count)
                 {
+                    _persistedProtocolIndex = protIdx;
                     cboProtocol.SelectedIndex = protIdx;
                     ApplyProtocolHandlerByIndex(protIdx);
                 }
@@ -2473,7 +2492,9 @@ namespace BMS_Protocol_Simulator
         {
             if (!_isConfigInitialized) return;
             SimulatorDefaultsConfig cfg = new SimulatorDefaultsConfig();
-            int protIdx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+            int protIdx = (_persistedProtocolIndex >= 0 && cboProtocol != null && _persistedProtocolIndex < cboProtocol.Items.Count)
+                ? _persistedProtocolIndex
+                : ((cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0);
             cfg.Protocol = SimulatorDefaultsConfig.ProtocolNameFromIndex(protIdx);
 
             int baud = 9600;
@@ -2501,6 +2522,7 @@ namespace BMS_Protocol_Simulator
             int idx = cboProtocol.SelectedIndex;
             if (!_isUpdatingUi)
             {
+                _persistedProtocolIndex = idx;
                 ApplyProtocolHandlerByIndex(idx);
                 if (_comm.CurrentWorkMode == WorkMode.MasterPoller)
                 {
@@ -2597,14 +2619,13 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnPortDisconnected(object sender, PortDisconnectedEventArgs e)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed || _comm.IsRunning) return;
                 RefreshPorts(true);
                 SetConnectionUiState(false, "⚠️ " + e.Reason + "（已自动关闭串口）");
                 AppendSystemNoticeToLog("⚠️ [链路断开] " + e.Reason + "，已自动关闭串口并恢复就绪状态。");
-            }));
+            });
         }
 
         private void AppendSystemNoticeToLog(string notice)
@@ -2669,10 +2690,14 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnAutoAdapted(object sender, AutoAdaptEventArgs e)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
-                if (this.IsDisposed || _comm.CurrentWorkMode != WorkMode.SlaveSimulator) return;
+                if (this.IsDisposed || _comm == null || _comm.CurrentWorkMode != WorkMode.SlaveSimulator ||
+                    !_comm.AutoAdaptEnabled || chkAutoAdapt == null || !chkAutoAdapt.Checked ||
+                    e.ProtocolVersion != _comm.ProtocolVersion)
+                {
+                    return;
+                }
 
                 string targetProtName = e.Protocol == DetectedProtocolType.LibModbus ? "SHENGYANG" : (e.Protocol == DetectedProtocolType.Jbd ? "JBD" : e.Protocol.ToString().ToUpper());
                 for (int i = 0; i < cboProtocol.Items.Count; i++)
@@ -2681,9 +2706,15 @@ namespace BMS_Protocol_Simulator
                     {
                         if (cboProtocol.SelectedIndex != i)
                         {
-                            _isUpdatingUi = true;
-                            cboProtocol.SelectedIndex = i;
-                            _isUpdatingUi = false;
+                            try
+                            {
+                                _isUpdatingUi = true;
+                                cboProtocol.SelectedIndex = i;
+                            }
+                            finally
+                            {
+                                _isUpdatingUi = false;
+                            }
                         }
                         break;
                     }
@@ -2692,8 +2723,7 @@ namespace BMS_Protocol_Simulator
                 UpdateProtocolControlStates();
                 UpdateProtocolBadge();
                 lblStatusText.Text = string.Format("自适应生效：已切换为 [{0}] 协议（保持当前电压与串数设定）", targetProtName);
-                SavePersistentConfig();
-            }));
+            });
         }
 
         private void SyncModelToUI()
@@ -2776,9 +2806,7 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnLogEvent(object sender, LogEventArgs e)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed || rtbLog.IsDisposed || !rtbLog.IsHandleCreated) return;
 
@@ -2912,7 +2940,7 @@ namespace BMS_Protocol_Simulator
                         rtbLog.Invalidate();
                     }
                 }
-            }));
+            });
         }
 
         private void RtbLog_MouseDoubleClick(object sender, MouseEventArgs e)
@@ -2943,12 +2971,11 @@ namespace BMS_Protocol_Simulator
 
         private void Comm_OnStatusChanged(object sender, string msg)
         {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            this.BeginInvoke(new Action(delegate()
+            SafeBeginInvoke(delegate()
             {
                 if (this.IsDisposed) return;
                 lblStatusText.Text = msg;
-            }));
+            });
         }
 
         private void BtnExportLog_Click(object sender, EventArgs e)
