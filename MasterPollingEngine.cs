@@ -271,6 +271,7 @@ namespace BMS_Protocol_Simulator
         private readonly LatencyStatistics _latencyStats = new LatencyStatistics();
         private volatile int _pollProfileInt = (int)PollProfile.Standard;
         private long _nextTransactionId = 0;
+        private long _telemetryVersion = 0;
 
         public CaptureRingBuffer CaptureBuffer { get; private set; }
         public PollProfile PollProfile { get { return (PollProfile)_pollProfileInt; } set { _pollProfileInt = (int)value; } }
@@ -284,9 +285,10 @@ namespace BMS_Protocol_Simulator
             IMasterProtocolCodec codec = MasterModbusCodecs.TryCreate(handler) ?? MasterPylonJbdCodecs.TryCreate(handler);
             return codec != null ? codec : new LegacyHandlerMasterCodec(handler);
         }
+        public long TelemetryVersion { get { return Interlocked.Read(ref _telemetryVersion); } }
         public MasterTelemetrySnapshot GetSnapshotCopy() { lock (_snapshotLock) { return _masterSnapshot.Clone(); } }
         public LatencyStatsSnapshot GetLatencyStats() { return _latencyStats.GetSnapshot(); }
-        public void ResetTelemetryAndStats() { lock (_snapshotLock) { _masterSnapshot.Reset(); } _latencyStats.Reset(); }
+        public void ResetTelemetryAndStats() { lock (_snapshotLock) { _masterSnapshot.Reset(); } _latencyStats.Reset(); Interlocked.Increment(ref _telemetryVersion); }
         public void ClearCaptureBuffer() { CaptureBuffer.Clear(); }
 
         public int DrainUnsolicitedBusNoise(ISerialTransport transport, string protocolName, byte targetId, Action<CaptureRecord> onCapture)
@@ -368,8 +370,8 @@ namespace BMS_Protocol_Simulator
                     dec = codec.DecodeResponse(request, rxFinal, rxFinal.Length, _masterSnapshot);
                     if (dec.IsProtocolException) _masterSnapshot.ExceptionFrames++;
                 }
-                if (dec.Success) { tx.Status = PollTransactionStatus.Completed; rxKind = CaptureRecordKind.RxValid; summary = dec.Summary; _latencyStats.Record(timing); }
-                else if (dec.IsProtocolException) { tx.Status = PollTransactionStatus.ExceptionResponse; rxKind = CaptureRecordKind.RxException; summary = dec.Summary; err = dec.ErrorReason; _latencyStats.Record(timing); }
+                if (dec.Success) { tx.Status = PollTransactionStatus.Completed; rxKind = CaptureRecordKind.RxValid; summary = dec.Summary; _latencyStats.Record(timing); Interlocked.Increment(ref _telemetryVersion); }
+                else if (dec.IsProtocolException) { tx.Status = PollTransactionStatus.ExceptionResponse; rxKind = CaptureRecordKind.RxException; summary = dec.Summary; err = dec.ErrorReason; _latencyStats.Record(timing); Interlocked.Increment(ref _telemetryVersion); }
                 else if (dec.IsChecksumError) { tx.Status = PollTransactionStatus.ChecksumError; rxKind = CaptureRecordKind.RxBadChecksum; err = dec.ErrorReason; summary = "[RX校验错误] " + err; }
                 else { tx.Status = PollTransactionStatus.DecodeError; rxKind = CaptureRecordKind.RxDecodeFailed; err = dec.ErrorReason; summary = "[RX解码失败] " + err; }
             }

@@ -721,7 +721,9 @@ namespace BMS_Protocol_Simulator
         private ContextMenuStrip _captureContextMenu;
         private Timer _masterUiTimer;
         private long _lastCaptureSeqId = 0;
+        private long _lastDashVersion = -1;
         private long _lastSyncedSuccessFrames = -1;
+        private long _lastSyncedExceptionFrames = 0;
         private DateTime? _lastSyncedUpdatedUtc = null;
         private Font _captureGridFont;
 
@@ -756,7 +758,11 @@ namespace BMS_Protocol_Simulator
         private Font _logFont;
         private Timer _deviceChangeTimer;
 
-        private bool _isUpdatingUi = false;
+        private int _uiUpdateDepth = 0;
+        private bool _isUpdatingUi { get { return _uiUpdateDepth > 0; } }
+        private void BeginUiUpdate() { _uiUpdateDepth++; }
+        private void EndUiUpdate() { if (_uiUpdateDepth > 0) _uiUpdateDepth--; }
+        private int _savedSlaveSpecificId = 1;
         private bool _isConfigInitialized = false;
         private bool _hasMasterTelemetryReceived = false;
         private int _persistedProtocolIndex = 0;
@@ -986,20 +992,28 @@ namespace BMS_Protocol_Simulator
             numSpecificId = new NumericUpDown { Minimum = 0, Maximum = 247, Value = 1, Width = 50, Enabled = false, Margin = new Padding(0, 3, 8, 0) };
             numSpecificId.ValueChanged += delegate(object s, EventArgs e) {
                 int newId = (int)numSpecificId.Value;
-                bool idChanged = (_comm.TargetSlaveId != (byte)newId);
-                _comm.SpecificId = newId;
-                _comm.TargetSlaveId = (byte)newId;
-                if (!_isUpdatingUi)
+                bool isMaster = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller);
+                int idx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+                if (isMaster)
                 {
-                    if (idChanged && _comm.CurrentWorkMode == WorkMode.MasterPoller)
+                    if (idx == 3 && newId < 2) newId = 2;
+                    bool idChanged = (_comm.TargetSlaveId != (byte)newId);
+                    _comm.TargetSlaveId = (byte)newId;
+                    if (!_isUpdatingUi && idChanged)
                     {
                         _hasMasterTelemetryReceived = false;
                         ClearMasterTelemetryDisplay();
                         ResetCommContextWithBannerGuard();
                     }
-                    SavePersistentConfig();
+                    return;
                 }
+                _savedSlaveSpecificId = newId;
+                _comm.SpecificId = newId;
+                _comm.TargetSlaveId = (byte)newId;
+                if (!_isUpdatingUi) SavePersistentConfig();
             };
+            numSpecificId.Validating += delegate(object s, System.ComponentModel.CancelEventArgs e) { WarnIfPylonMasterIdClamped(); };
+            numSpecificId.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) WarnIfPylonMasterIdClamped(); };
             flpTopRow2.Controls.Add(numSpecificId);
 
             // 从机通信层故障注入与单芯压差模拟控件 (激活态醒目高亮)
@@ -1101,24 +1115,24 @@ namespace BMS_Protocol_Simulator
                         if (dr == DialogResult.OK && dlg.SelectedSlaveId.HasValue)
                         {
                             byte selectedId = dlg.SelectedSlaveId.Value;
+                            int idx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+                            if (idx == 3 && selectedId < 2) selectedId = 2;
                             if (_comm.TargetSlaveId != selectedId)
                             {
                                 _hasMasterTelemetryReceived = false;
                                 ClearMasterTelemetryDisplay();
                                 ResetCommContextWithBannerGuard();
                             }
-                            _isUpdatingUi = true;
+                            BeginUiUpdate();
                             try
                             {
                                 numSpecificId.Value = selectedId;
                             }
                             finally
                             {
-                                _isUpdatingUi = false;
+                                EndUiUpdate();
                             }
                             _comm.TargetSlaveId = selectedId;
-                            _comm.SpecificId = selectedId;
-                            SavePersistentConfig();
                             SetStatusMessage(string.Format("✓ 已切换至目标从机 ID: {0}", selectedId), true);
                             if (_comm.PollIntervalMs == 0 && _comm.IsOpen)
                             {
@@ -1169,6 +1183,7 @@ namespace BMS_Protocol_Simulator
 
             btnSinglePoll = new Button { Text = "单步轮询", Width = 72, Height = 25, Margin = new Padding(2, 2, 6, 0), Visible = false };
             btnSinglePoll.Click += delegate(object s, EventArgs e) {
+                this.Validate();
                 if (_comm.IsRunning && !_comm.IsPhysicalPortOpen)
                 {
                     _comm.NotifyExternalPortLost("检测到串口物理连接已断开");
@@ -1576,7 +1591,7 @@ namespace BMS_Protocol_Simulator
         private void RollbackNumeric(NumericUpDown num)
         {
             if (num == null) return;
-            _isUpdatingUi = true;
+            BeginUiUpdate();
             try
             {
                 decimal committed = _committedValues.ContainsKey(num) ? _committedValues[num] : num.Value;
@@ -1600,7 +1615,7 @@ namespace BMS_Protocol_Simulator
             }
             finally
             {
-                _isUpdatingUi = false;
+                EndUiUpdate();
             }
         }
 
@@ -1737,7 +1752,7 @@ namespace BMS_Protocol_Simulator
                     }
 
                     targetVal = parsed;
-                    _isUpdatingUi = true;
+                    BeginUiUpdate();
                     try
                     {
                         num.Value = targetVal;
@@ -1746,7 +1761,7 @@ namespace BMS_Protocol_Simulator
                     }
                     finally
                     {
-                        _isUpdatingUi = false;
+                        EndUiUpdate();
                     }
                 }
                 else
@@ -1783,14 +1798,14 @@ namespace BMS_Protocol_Simulator
                 }
 
                 targetVal = rounded;
-                _isUpdatingUi = true;
+                BeginUiUpdate();
                 try
                 {
                     num.Value = targetVal;
                 }
                 finally
                 {
-                    _isUpdatingUi = false;
+                    EndUiUpdate();
                 }
             }
 
@@ -1901,7 +1916,7 @@ namespace BMS_Protocol_Simulator
 
                 if (autoEnabled)
                 {
-                    _isUpdatingUi = true;
+                    BeginUiUpdate();
                     try
                     {
                         if (isCharge && chkChgEn != null) chkChgEn.Checked = true;
@@ -1909,21 +1924,21 @@ namespace BMS_Protocol_Simulator
                     }
                     finally
                     {
-                        _isUpdatingUi = false;
+                        EndUiUpdate();
                     }
                     UpdateAlarmProtectionVisualStyles();
                 }
 
                 if (blockedByProtection)
                 {
-                    _isUpdatingUi = true;
+                    BeginUiUpdate();
                     try
                     {
                         UpdateNumericCommitted(num, (decimal)effectiveLimit);
                     }
                     finally
                     {
-                        _isUpdatingUi = false;
+                        EndUiUpdate();
                     }
                     FlashControlColor(num, Color.FromArgb(254, 240, 138));
                     double remembered = isCharge ? _userConfiguredMaxChgI : _userConfiguredMaxDisI;
@@ -2232,7 +2247,7 @@ namespace BMS_Protocol_Simulator
                     _model.MaxDischargeCurrent = effectiveMaxDis;
                 }
 
-                _isUpdatingUi = true;
+                BeginUiUpdate();
                 try
                 {
                     UpdateNumericCommitted(numMaxChgI, (decimal)effectiveMaxChg);
@@ -2240,7 +2255,7 @@ namespace BMS_Protocol_Simulator
                 }
                 finally
                 {
-                    _isUpdatingUi = false;
+                    EndUiUpdate();
                 }
             };
 
@@ -2719,6 +2734,8 @@ namespace BMS_Protocol_Simulator
                     _comm.ResetStatistics();
                 }
                 _lastCaptureSeqId = 0;
+                _lastDashVersion = -1;
+                _lastSyncedExceptionFrames = 0;
                 _hasUnexportedCaptures = false;
                 if (dgvCapture != null) dgvCapture.Rows.Clear();
                 UpdateCaptureStatsLabels();
@@ -2827,7 +2844,7 @@ namespace BMS_Protocol_Simulator
             if (btnClearLog != null) _toolTip.SetToolTip(btnClearLog, "两步点击清空从机日志与 RX/TX/错误计数");
             if (btnClearCapture != null) _toolTip.SetToolTip(btnClearCapture, "两步点击清空主机抓包记录与统计计数");
             if (chkReplyAllIds != null) _toolTip.SetToolTip(chkReplyAllIds, "勾选后从机将应答总线上任意地址的查询帧");
-            if (numSpecificId != null) _toolTip.SetToolTip(numSpecificId, "从机本机地址或主机轮询目标从机 ID（Modbus 支持 0~247）");
+            if (numSpecificId != null) _toolTip.SetToolTip(numSpecificId, "从机本机地址（未勾选全ID应答时精确匹配线缆地址，如 PYLONTECH 0x02 填 2、0x12 填 18）或主机轮询目标 ID（Modbus 0~247；PYLONTECH 主机 2~247）");
             if (chkSimSilence != null) _toolTip.SetToolTip(chkSimSilence, "故障注入：开启后从机静默不回传任何应答帧");
             if (chkSimCrcErr != null) _toolTip.SetToolTip(chkSimCrcErr, "故障注入：在从机应答帧中故意注入校验错误");
             if (cboSimDelay != null) _toolTip.SetToolTip(cboSimDelay, "故障注入：附加从机应答延时，用于测试主机超时容限");
@@ -3338,7 +3355,7 @@ namespace BMS_Protocol_Simulator
 
         private void ClearMasterTelemetryDisplay()
         {
-            _isUpdatingUi = true;
+            BeginUiUpdate();
             try
             {
                 lock (_model.SyncRoot)
@@ -3388,7 +3405,9 @@ namespace BMS_Protocol_Simulator
                 {
                     _comm.MasterEngine.ResetTelemetryAndStats();
                 }
+                _lastDashVersion = -1;
                 _lastSyncedSuccessFrames = 0;
+                _lastSyncedExceptionFrames = 0;
                 _lastSyncedUpdatedUtc = null;
                 if (_masterDashboard != null)
                 {
@@ -3397,7 +3416,7 @@ namespace BMS_Protocol_Simulator
             }
             finally
             {
-                _isUpdatingUi = false;
+                EndUiUpdate();
             }
         }
 
@@ -3574,19 +3593,70 @@ namespace BMS_Protocol_Simulator
             UpdateActionButtonsState();
         }
 
+        private void SyncSpecificIdBoundsForCurrentMode(bool restoreSlaveValue)
+        {
+            if (numSpecificId == null) return;
+            bool isMaster = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller);
+            int idx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+            if (isMaster && idx == 3)
+            {
+                if (numSpecificId.Value < 2)
+                {
+                    BeginUiUpdate();
+                    try { numSpecificId.Value = 2; }
+                    finally { EndUiUpdate(); }
+                }
+                if (numSpecificId.Minimum != 2) numSpecificId.Minimum = 2;
+                if (_comm != null) _comm.TargetSlaveId = (byte)Math.Max(2, (int)numSpecificId.Value);
+                return;
+            }
+            if (numSpecificId.Minimum != 0) numSpecificId.Minimum = 0;
+            if (restoreSlaveValue)
+            {
+                int restored = Math.Max(0, Math.Min(247, _savedSlaveSpecificId));
+                BeginUiUpdate();
+                try { numSpecificId.Value = restored; }
+                finally { EndUiUpdate(); }
+                if (_comm != null) { _comm.SpecificId = restored; _comm.TargetSlaveId = (byte)restored; }
+            }
+            else if (isMaster && _comm != null)
+            {
+                _comm.TargetSlaveId = (byte)Math.Max(0, Math.Min(247, (int)numSpecificId.Value));
+            }
+        }
+
+        private void WarnIfPylonMasterIdClamped()
+        {
+            if (numSpecificId == null || _comm == null || _comm.CurrentWorkMode != WorkMode.MasterPoller) return;
+            int idx = (cboProtocol != null && cboProtocol.SelectedIndex >= 0) ? cboProtocol.SelectedIndex : 0;
+            if (idx != 3) return;
+            int raw;
+            if (int.TryParse(numSpecificId.Text.Trim(), out raw) && raw < 2)
+            {
+                SetStatusMessage("PYLONTECH 主机协议保留地址 0/1，目标 ID 已自动限幅为 2 (范围 2~247)", true);
+            }
+        }
+
         private void UpdateWorkModeUI()
         {
             bool isMaster = (cboWorkMode.SelectedIndex == 1);
             bool wasMaster = (_comm.CurrentWorkMode == WorkMode.MasterPoller);
             if (!wasMaster && isMaster)
             {
+                _savedSlaveSpecificId = (int)numSpecificId.Value;
                 _slaveModelSnapshot = _model.CaptureSnapshot();
                 _savedSlaveMaxChgI = _userConfiguredMaxChgI;
                 _savedSlaveMaxDisI = _userConfiguredMaxDisI;
             }
             _comm.CurrentWorkMode = isMaster ? WorkMode.MasterPoller : WorkMode.SlaveSimulator;
-            _comm.TargetSlaveId = (byte)numSpecificId.Value;
-            _comm.SpecificId = (int)numSpecificId.Value;
+            if (isMaster)
+            {
+                SyncSpecificIdBoundsForCurrentMode(false);
+            }
+            else
+            {
+                SyncSpecificIdBoundsForCurrentMode(wasMaster);
+            }
             if (wasMaster != isMaster)
             {
                 ResetCommContextWithBannerGuard();
@@ -3770,40 +3840,46 @@ namespace BMS_Protocol_Simulator
                     UpdateActionButtonsState();
                 }
 
-                MasterTelemetrySnapshot snap = _comm.GetMasterSnapshot();
-                LatencyStatsSnapshot stats = _comm.GetMasterLatencyStats();
+                long curVer = (_comm.MasterEngine != null) ? _comm.MasterEngine.TelemetryVersion : -1;
+                MasterTelemetrySnapshot snap = null;
+                if (curVer != _lastDashVersion)
+                {
+                    snap = _comm.GetMasterSnapshot();
+                    LatencyStatsSnapshot stats = _comm.GetMasterLatencyStats();
+                    _lastSyncedExceptionFrames = snap.ExceptionFrames;
+                    if (_masterDashboard != null && !_masterDashboard.IsDisposed)
+                    {
+                        _masterDashboard.UpdateData(snap, stats);
+                    }
+
+                    bool telemetryChanged = (snap.SuccessfulFrames != _lastSyncedSuccessFrames) ||
+                                            (snap.LastUpdatedUtc != _lastSyncedUpdatedUtc);
+                    if (telemetryChanged)
+                    {
+                        if (snap.HasAnyTelemetry)
+                        {
+                            _hasMasterTelemetryReceived = true;
+                            ProjectMasterSnapshotToLeftControls(snap);
+                            if (!IsMasterBmsLostActive() && snap.SuccessfulFrames > 0 && DateTime.UtcNow >= _statusHoldUntilUtc)
+                            {
+                                lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (成功帧: {1} | {2:HH:mm:ss})",
+                                    _comm.TargetSlaveId, snap.SuccessfulFrames, DateTime.Now);
+                            }
+                        }
+                        else
+                        {
+                            _hasMasterTelemetryReceived = false;
+                            ClearMasterTelemetryDisplay();
+                        }
+                        _lastSyncedSuccessFrames = snap.SuccessfulFrames;
+                        _lastSyncedUpdatedUtc = snap.LastUpdatedUtc;
+                    }
+                    _lastDashVersion = (!snap.HasAnyTelemetry && _comm.MasterEngine != null) ? _comm.MasterEngine.TelemetryVersion : curVer;
+                }
 
                 UpdateCaptureStatsLabels(snap);
                 UpdateStatsLabels();
-                if (_masterDashboard != null && !_masterDashboard.IsDisposed)
-                {
-                    _masterDashboard.UpdateData(snap, stats);
-                }
-
                 SyncBmsLostStatusBar();
-
-                bool telemetryChanged = (snap.SuccessfulFrames != _lastSyncedSuccessFrames) ||
-                                        (snap.LastUpdatedUtc != _lastSyncedUpdatedUtc);
-                if (telemetryChanged)
-                {
-                    if (snap.HasAnyTelemetry)
-                    {
-                        _hasMasterTelemetryReceived = true;
-                        ProjectMasterSnapshotToLeftControls(snap);
-                        if (!IsMasterBmsLostActive() && snap.SuccessfulFrames > 0 && DateTime.UtcNow >= _statusHoldUntilUtc)
-                        {
-                            lblStatusText.Text = string.Format("✓ [主机遥测回显] 目标从机ID:{0} 遥测已更新 (成功帧: {1} | {2:HH:mm:ss})",
-                                _comm.TargetSlaveId, snap.SuccessfulFrames, DateTime.Now);
-                        }
-                    }
-                    else
-                    {
-                        _hasMasterTelemetryReceived = false;
-                        ClearMasterTelemetryDisplay();
-                    }
-                    _lastSyncedSuccessFrames = snap.SuccessfulFrames;
-                    _lastSyncedUpdatedUtc = snap.LastUpdatedUtc;
-                }
             }
             catch { }
         }
@@ -3962,7 +4038,7 @@ namespace BMS_Protocol_Simulator
         {
             if (lblCaptureStats == null || _comm == null) return;
             long total = _comm.CaptureBuffer.TotalWritten;
-            long errCount = snap != null ? Math.Max(snap.ExceptionFrames, _comm.ErrorCount) : _comm.ErrorCount;
+            long errCount = snap != null ? Math.Max(snap.ExceptionFrames, _comm.ErrorCount) : Math.Max(_lastSyncedExceptionFrames, _comm.ErrorCount);
             long dropped = _comm.CaptureBuffer.DroppedCount;
             lblCaptureStats.Text = string.Format(CultureInfo.InvariantCulture,
                 "总帧:{0} | 异常:{1} | 丢弃:{2}", total, errCount, dropped);
@@ -3988,7 +4064,7 @@ namespace BMS_Protocol_Simulator
         private void ProjectMasterSnapshotToLeftControls(MasterTelemetrySnapshot snap)
         {
             if (snap == null) return;
-            _isUpdatingUi = true;
+            BeginUiUpdate();
             try
             {
                 SetLeftNullableNumeric(numVoltage, snap.Voltage);
@@ -4034,7 +4110,7 @@ namespace BMS_Protocol_Simulator
             }
             finally
             {
-                _isUpdatingUi = false;
+                EndUiUpdate();
             }
         }
 
@@ -4063,6 +4139,7 @@ namespace BMS_Protocol_Simulator
 
         private void ExportMasterReport()
         {
+            this.Validate();
             using (SaveFileDialog sfd = new SaveFileDialog())
             {
                 byte targetId = _comm != null ? _comm.TargetSlaveId : (byte)numSpecificId.Value;
@@ -4194,7 +4271,7 @@ namespace BMS_Protocol_Simulator
         {
             SimulatorDefaultsConfig cfg = SimulatorDefaultsConfig.Load(SimulatorDefaultsConfig.DefaultFilePath);
 
-            _isUpdatingUi = true;
+            BeginUiUpdate();
             try
             {
                 string targetBaud = cfg.BaudRate.ToString();
@@ -4228,6 +4305,8 @@ namespace BMS_Protocol_Simulator
                 _comm.ReplyAllIds = cfg.ReplyAllIds;
 
                 int clampedId = Math.Max(0, Math.Min(247, cfg.SpecificId));
+                _savedSlaveSpecificId = clampedId;
+                numSpecificId.Minimum = 0;
                 numSpecificId.Value = clampedId;
                 numSpecificId.Enabled = !cfg.ReplyAllIds;
                 _comm.SpecificId = clampedId;
@@ -4235,7 +4314,7 @@ namespace BMS_Protocol_Simulator
             }
             finally
             {
-                _isUpdatingUi = false;
+                EndUiUpdate();
             }
         }
 
@@ -4257,7 +4336,9 @@ namespace BMS_Protocol_Simulator
             cfg.BaudRate = baud;
             cfg.AutoAdapt = (chkAutoAdapt != null && chkAutoAdapt.Checked);
             cfg.ReplyAllIds = (chkReplyAllIds == null || chkReplyAllIds.Checked);
-            cfg.SpecificId = (numSpecificId != null) ? (int)numSpecificId.Value : 1;
+            cfg.SpecificId = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller)
+                ? Math.Max(0, Math.Min(247, _savedSlaveSpecificId))
+                : ((numSpecificId != null) ? (int)numSpecificId.Value : 1);
 
             lock (_model.SyncRoot)
             {
@@ -4274,25 +4355,16 @@ namespace BMS_Protocol_Simulator
             if (!_isUpdatingUi)
             {
                 _persistedProtocolIndex = idx;
-                ApplyProtocolHandlerByIndex(idx);
-
-                // UX-01: 切入 PYLONTECH 时若 ID < 2 自动设为 2 并同步
-                if (idx == 3 && numSpecificId != null && numSpecificId.Value < 2)
+                bool isMaster = (_comm != null && _comm.CurrentWorkMode == WorkMode.MasterPoller);
+                if (isMaster)
                 {
-                    _isUpdatingUi = true;
-                    try
-                    {
-                        numSpecificId.Value = 2;
-                    }
-                    finally
-                    {
-                        _isUpdatingUi = false;
-                    }
-                    if (_comm != null)
-                    {
-                        _comm.TargetSlaveId = 2;
-                        _comm.SpecificId = 2;
-                    }
+                    SyncSpecificIdBoundsForCurrentMode(false);
+                    ApplyProtocolHandlerByIndex(idx);
+                }
+                else
+                {
+                    ApplyProtocolHandlerByIndex(idx);
+                    SyncSpecificIdBoundsForCurrentMode(false);
                 }
 
                 if (cboCaptureProtoFilter != null && cboCaptureProtoFilter.SelectedIndex != 0)
@@ -4300,7 +4372,7 @@ namespace BMS_Protocol_Simulator
                     cboCaptureProtoFilter.SelectedIndex = 0;
                 }
 
-                if (_comm.CurrentWorkMode == WorkMode.MasterPoller)
+                if (isMaster)
                 {
                     _hasMasterTelemetryReceived = false;
                     ClearMasterTelemetryDisplay();
@@ -4500,14 +4572,14 @@ namespace BMS_Protocol_Simulator
                     {
                         if (cboProtocol.SelectedIndex != i)
                         {
+                            BeginUiUpdate();
                             try
                             {
-                                _isUpdatingUi = true;
                                 cboProtocol.SelectedIndex = i;
                             }
                             finally
                             {
-                                _isUpdatingUi = false;
+                                EndUiUpdate();
                             }
                         }
                         break;
@@ -4526,7 +4598,7 @@ namespace BMS_Protocol_Simulator
             if (snap.MaxChargeCurrent > 0) _userConfiguredMaxChgI = snap.MaxChargeCurrent;
             if (snap.MaxDischargeCurrent > 0) _userConfiguredMaxDisI = snap.MaxDischargeCurrent;
 
-            _isUpdatingUi = true;
+            BeginUiUpdate();
             try
             {
                 UpdateNumericCommitted(numVoltage, (decimal)snap.Voltage);
@@ -4590,7 +4662,9 @@ namespace BMS_Protocol_Simulator
                 {
                     _comm.MasterEngine.ResetTelemetryAndStats();
                 }
+                _lastDashVersion = -1;
                 _lastSyncedSuccessFrames = 0;
+                _lastSyncedExceptionFrames = 0;
                 _lastSyncedUpdatedUtc = null;
                 if (_masterDashboard != null)
                 {
@@ -4599,7 +4673,7 @@ namespace BMS_Protocol_Simulator
             }
             finally
             {
-                _isUpdatingUi = false;
+                EndUiUpdate();
             }
         }
 

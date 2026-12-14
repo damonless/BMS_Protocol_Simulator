@@ -312,7 +312,7 @@ namespace BMS_Protocol_Simulator
             if (regAddr >= 0x0011 && regAddr <= 0x0024)
                 return string.Format("电芯 #{0} 电压: {1:F1} V", regAddr - 0x0010, uVal / 10.0);
             if (regAddr >= 0x0026 && regAddr <= 0x002F)
-                return string.Format("温度 #{0}: {1:F1} °C", regAddr - 0x0025, (uVal / 10.0) - 273.15);
+                return (uVal == 0x0000 || uVal == 0xFFFF) ? string.Format("温度 #{0}: 未支持(0x{1:X4})", regAddr - 0x0025, uVal) : string.Format("温度 #{0}: {1:F1} °C", regAddr - 0x0025, (uVal / 10.0) - 273.15);
             if (regAddr >= 0x0041 && regAddr <= 0x004A)
             {
                 int pair = regAddr - 0x0041;
@@ -510,10 +510,10 @@ namespace BMS_Protocol_Simulator
         internal static byte HexU8(string hex, int off) { return byte.Parse(hex.Substring(off, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
         internal static ushort HexU16(string hex, int off) { return ushort.Parse(hex.Substring(off, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
         private static uint HexU24(string hex, int off) { return uint.Parse(hex.Substring(off, 6), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
-        private static double KToC(ushort k) { return (k - 2731) / 10.0; }
+        private static string FmtK(ushort k) { return k == 0xFFFF ? "未支持(0xFFFF)" : string.Format("{0:F1} °C", (k - 2731) / 10.0); }
+        private static string FmtTempTri(string info, int o) { return string.Format("{0} / {1}({2}) / {3}({4})", FmtK(HexU16(info, o)), FmtK(HexU16(info, o + 4)), info.Substring(o + 8, 4), FmtK(HexU16(info, o + 12)), info.Substring(o + 16, 4)); }
         private static string HexAscii(string hex, int off, int bytes) { byte[] b = new byte[bytes]; for (int i = 0; i < bytes; i++) b[i] = HexU8(hex, off + i * 2); return Encoding.ASCII.GetString(b).TrimEnd('\0', ' '); }
         private static void AddRow(List<string[]> rows, string k, string v) { rows.Add(new string[] { k, v }); }
-
         internal static List<string[]> BuildPylonInfoRows(string cid2, string ver, string info)
         {
             List<string[]> rows = new List<string[]>();
@@ -525,14 +525,16 @@ namespace BMS_Protocol_Simulator
             }
             else if (cid2 == "61" && info.Length >= 98)
             {
-                ushort uV = HexU16(info, 0); short sI = (short)HexU16(info, 4);
-                AddRow(rows, "系统平均总压", uV == 0xFFFF ? "无效 (0xFFFF)" : string.Format("{0:F3} V ({1} mV)", uV / 1000.0, uV));
+                ushort uV = HexU16(info, 0), maxCv = HexU16(info, 22), minCv = HexU16(info, 30), c1 = HexU16(info, 10), c2 = HexU16(info, 14);
+                byte soc = HexU8(info, 8), soh1 = HexU8(info, 18), soh2 = HexU8(info, 20);
+                short sI = (short)HexU16(info, 4);
+                AddRow(rows, "系统平均总压", uV == 0xFFFF ? "未支持(0xFFFF)" : string.Format("{0:F3} V ({1} mV)", uV / 1000.0, uV));
                 AddRow(rows, "系统总电流(H1)", string.Format("{0:F2} A (0.01A精度, 原始={1})", sI / 100.0, sI));
-                AddRow(rows, "SOC / SOH / 循环", string.Format("SOC={0}% | AvgSOH={1}% | MinSOH={2}% | Cyc={3}/{4}", HexU8(info, 8), HexU8(info, 18), HexU8(info, 20), HexU16(info, 10), HexU16(info, 14)));
-                AddRow(rows, "最高/低单芯电压", string.Format("{0} mV (Mod:{1}) / {2} mV (Mod:{3})", HexU16(info, 22), info.Substring(26, 4), HexU16(info, 30), info.Substring(34, 4)));
-                AddRow(rows, "单芯温(均/高/低)", string.Format("{0:F1} / {1:F1}({2}) / {3:F1}({4}) °C", KToC(HexU16(info, 38)), KToC(HexU16(info, 42)), info.Substring(46, 4), KToC(HexU16(info, 50)), info.Substring(54, 4)));
-                AddRow(rows, "MOS温(均/高/低)", string.Format("{0:F1} / {1:F1}({2}) / {3:F1}({4}) °C", KToC(HexU16(info, 58)), KToC(HexU16(info, 62)), info.Substring(66, 4), KToC(HexU16(info, 70)), info.Substring(74, 4)));
-                AddRow(rows, "BMS温(均/高/低)", string.Format("{0:F1} / {1:F1}({2}) / {3:F1}({4}) °C", KToC(HexU16(info, 78)), KToC(HexU16(info, 82)), info.Substring(86, 4), KToC(HexU16(info, 90)), info.Substring(94, 4)));
+                AddRow(rows, "SOC / SOH / 循环", string.Format("SOC={0} | AvgSOH={1} | MinSOH={2} | Cyc={3}/{4}", soc == 0xFF ? "0xFF" : (soc + "%"), soh1 == 0xFF ? "0xFF" : (soh1 + "%"), soh2 == 0xFF ? "0xFF" : (soh2 + "%"), c1 == 0xFFFF ? "0xFFFF" : c1.ToString(), c2 == 0xFFFF ? "0xFFFF" : c2.ToString()));
+                AddRow(rows, "最高/低单芯电压", string.Format("{0} (Mod:{1}) / {2} (Mod:{3})", maxCv == 0xFFFF ? "未支持(0xFFFF)" : (maxCv + " mV"), info.Substring(26, 4), minCv == 0xFFFF ? "未支持(0xFFFF)" : (minCv + " mV"), info.Substring(34, 4)));
+                AddRow(rows, "单芯温(均/高/低)", FmtTempTri(info, 38));
+                AddRow(rows, "MOS温(均/高/低)", FmtTempTri(info, 58));
+                AddRow(rows, "BMS温(均/高/低)", FmtTempTri(info, 78));
             }
             else if (cid2 == "62" && info.Length >= 8)
             {
@@ -555,7 +557,7 @@ namespace BMS_Protocol_Simulator
                 int m = HexU8(info, 4), tempOff = 6 + m * 4, n = info.Length >= tempOff + 2 ? HexU8(info, tempOff) : 0, currOff = tempOff + 2 + n * 4;
                 AddRow(rows, "INFOFLAG / CmdVal", string.Format("0x{0} / 0x{1}", info.Substring(0, 2), info.Substring(2, 2)));
                 if (m > 0 && info.Length >= tempOff) { List<string> cs = new List<string>(); for (int i = 0; i < m; i++) cs.Add(string.Format("#{0}:{1}mV", i + 1, HexU16(info, 6 + i * 4))); AddRow(rows, string.Format("电芯电压 ({0}串)", m), string.Join(", ", cs.ToArray())); }
-                if (n > 0 && info.Length >= currOff) { List<string> ts = new List<string>(); for (int i = 0; i < n; i++) ts.Add(string.Format("T{0}:{1:F1}°C", i + 1, KToC(HexU16(info, tempOff + 2 + i * 4)))); AddRow(rows, string.Format("温度探头 ({0}路)", n), string.Join(", ", ts.ToArray())); }
+                if (n > 0 && info.Length >= currOff) { List<string> ts = new List<string>(); for (int i = 0; i < n; i++) ts.Add(string.Format("T{0}:{1}", i + 1, FmtK(HexU16(info, tempOff + 2 + i * 4)))); AddRow(rows, string.Format("温度探头 ({0}路)", n), string.Join(", ", ts.ToArray())); }
                 if (info.Length >= currOff + 22)
                 {
                     byte udef = HexU8(info, currOff + 12);
@@ -583,7 +585,7 @@ namespace BMS_Protocol_Simulator
                 for (int i = 0; i < 12; i++)
                 {
                     ushort v = HexU16(info, 2 + i * 4);
-                    string val = (i == 3 || i == 4 || i == 9 || i == 10) ? string.Format("{0:F1} °C", KToC(v)) : ((i == 5 || i == 11) ? string.Format("{0:F1} A", ((short)v) / 10.0) : string.Format("{0} mV", v));
+                    string val = (i == 3 || i == 4 || i == 9 || i == 10) ? FmtK(v) : ((i == 5 || i == 11) ? string.Format("{0:F1} A", ((short)v) / 10.0) : (v == 0xFFFF ? "未支持(0xFFFF)" : string.Format("{0} mV", v)));
                     AddRow(rows, Pylon47ParamNames[i], val);
                 }
             }

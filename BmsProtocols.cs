@@ -1630,12 +1630,7 @@ namespace BMS_Protocol_Simulator
         {
             if (adrVal == 0x00 || adrVal == 0xFF) return false;
             if (replyAllIds) return true;
-
-            int group = (adrVal >> 4) & 0x0F;
-            int unit = adrVal & 0x0F;
-            if (adrVal == specificId) return true;
-            return group <= 7 && unit != 0 &&
-                   (unit == specificId || (specificId >= 1 && specificId <= 14 && unit == specificId + 1));
+            return adrVal == specificId;
         }
 
         public bool TryProcessQuery(byte[] rxBuffer, int rxLength, BmsDataModel model, bool replyAllIds, int specificId, out byte[] txResponse, out string decodedInfo)

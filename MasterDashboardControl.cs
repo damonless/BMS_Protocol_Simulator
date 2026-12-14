@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -9,6 +10,10 @@ namespace BMS_Protocol_Simulator
 {
     public class MasterDashboardControl : UserControl
     {
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        private const int WM_SETREDRAW = 0x000B;
+
         private sealed class BufferedDataGridView : DataGridView
         {
             public BufferedDataGridView()
@@ -24,60 +29,29 @@ namespace BMS_Protocol_Simulator
             }
         }
 
-        private ToolTip _toolTip;
-        private ContextMenuStrip _gridMenu;
-        private Font _fontRegular;
-        private Font _fontBold;
-        private Font _fontSmall;
-        private Font _fontMono;
+        private sealed class GridSyncState
+        {
+            public readonly Dictionary<string, DataGridViewRow> Map = new Dictionary<string, DataGridViewRow>(StringComparer.Ordinal);
+            public readonly List<string> KeyOrder = new List<string>();
+        }
 
-        private Label _lblLatSamples;
-        private Label _lblLatRtt;
-        private Label _lblLatSub;
-
-        private Label _lblIdLine;
-        private TextBox _lblVerLine;
-        private TextBox _lblVendorLine;
-        private Label _lblCoreLine;
-        private Label _lblStatusLine;
-        private Label _lblCellSummary;
-
-        private BufferedDataGridView _dgvCells;
-        private BufferedDataGridView _dgvTemps;
-        private BufferedDataGridView _dgvRaw;
-
-        private readonly Dictionary<string, DataGridViewRow> _cellRows = new Dictionary<string, DataGridViewRow>();
-        private readonly Dictionary<string, DataGridViewRow> _tempRows = new Dictionary<string, DataGridViewRow>();
-        private readonly Dictionary<string, DataGridViewRow> _rawRows = new Dictionary<string, DataGridViewRow>();
+        private static readonly Color ColorHiBack = Color.FromArgb(254, 226, 226), ColorHiFore = Color.FromArgb(185, 28, 28);
+        private static readonly Color ColorLoBack = Color.FromArgb(219, 234, 254), ColorLoFore = Color.FromArgb(29, 78, 216);
+        private ToolTip _toolTip; private ContextMenuStrip _gridMenu; private Font _fontRegular, _fontBold, _fontSmall, _fontMono; private TableLayoutPanel _tlpRoot;
+        private Label _lblHealthTop, _lblHealthBadge, _lblHealthFrames, _lblHealthElec, _lblLatKpiTop, _lblLatKpiRtt, _lblLatKpiSub, _lblCellSummary, _lblDetailCount;
+        private TextBox _txtIdentity, _txtDetailSearch; private ComboBox _cboDetailGroup; private CheckBox _chkHideUnsupported;
+        private BufferedDataGridView _dgvCells, _dgvTemps, _dgvRaw, _dgvLatency;
+        private readonly GridSyncState _cellSync = new GridSyncState(), _tempSync = new GridSyncState(), _rawSync = new GridSyncState(), _latSync = new GridSyncState();
+        private MasterTelemetrySnapshot _lastSnapshot; private LatencyStatsSnapshot _lastLatency; private bool _suppressDetailEvents;
 
         public int CellRowCount { get { return _dgvCells != null ? _dgvCells.Rows.Count : 0; } }
         public int TempRowCount { get { return _dgvTemps != null ? _dgvTemps.Rows.Count : 0; } }
         public int RawRowCount { get { return _dgvRaw != null ? _dgvRaw.Rows.Count : 0; } }
+        public int LatencyRowCount { get { return _dgvLatency != null ? _dgvLatency.Rows.Count : 0; } }
         public string CellSummaryText { get { return _lblCellSummary != null ? _lblCellSummary.Text : ""; } }
-
-        public string LatencySummaryText
-        {
-            get
-            {
-                return string.Format("{0} | {1} | {2}",
-                    _lblLatSamples != null ? _lblLatSamples.Text : "",
-                    _lblLatRtt != null ? _lblLatRtt.Text : "",
-                    _lblLatSub != null ? _lblLatSub.Text : "");
-            }
-        }
-
-        public string SummaryIdentityText
-        {
-            get
-            {
-                return string.Format("{0} | {1} | {2} | {3} | {4}",
-                    _lblIdLine != null ? _lblIdLine.Text : "",
-                    _lblVerLine != null ? _lblVerLine.Text : "",
-                    _lblVendorLine != null ? _lblVendorLine.Text : "",
-                    _lblCoreLine != null ? _lblCoreLine.Text : "",
-                    _lblStatusLine != null ? _lblStatusLine.Text : "");
-            }
-        }
+        public string DetailCountText { get { return _lblDetailCount != null ? _lblDetailCount.Text : ""; } }
+        public string LatencySummaryText { get { return DashboardFieldCatalog.BuildCompatLatencySummary(_lastLatency); } }
+        public string SummaryIdentityText { get { return DashboardFieldCatalog.BuildCompatSummaryIdentity(_lastSnapshot); } }
 
         public MasterDashboardControl()
         {
@@ -94,39 +68,42 @@ namespace BMS_Protocol_Simulator
 
         private void BuildLayout()
         {
-            TableLayoutPanel root = NewColLayout(new Padding(2),
-                new RowStyle(SizeType.Absolute, 86f), new RowStyle(SizeType.Absolute, 132f), new RowStyle(SizeType.Percent, 100f));
+            _toolTip = new ToolTip { AutoPopDelay = 12000, InitialDelay = 350, ReshowDelay = 200 };
+            _tlpRoot = NewColLayout(new Padding(2), new RowStyle(SizeType.Absolute, 82f), new RowStyle(SizeType.Absolute, 0f), new RowStyle(SizeType.Percent, 100f));
 
-            GroupBox gbLat = new GroupBox { Text = "4 维通信时延统计 (512 窗)", Dock = DockStyle.Fill, Font = _fontRegular };
-            TableLayoutPanel tlpLat = NewColLayout(new Padding(4, 2, 4, 2),
-                new RowStyle(SizeType.Percent, 33.3f), new RowStyle(SizeType.Percent, 33.3f), new RowStyle(SizeType.Percent, 33.4f));
-            _lblLatSamples = CreateInfoLabel(_fontBold, Color.FromArgb(30, 41, 59));
-            _lblLatRtt = CreateInfoLabel(_fontMono, Color.FromArgb(15, 23, 42));
-            _lblLatSub = CreateInfoLabel(_fontMono, Color.FromArgb(51, 65, 85));
-            _toolTip = new ToolTip { AutoPopDelay = 12000, InitialDelay = 400, ReshowDelay = 200 };
-            _toolTip.SetToolTip(_lblLatSamples, "512 窗：最近 512 次事务滑动窗口\n首字节 T_first_raw：主机发包完成至收到从机首字节耗时\n帧宽 T_frame：从机首字节至末字节传输耗时");
-            _toolTip.SetToolTip(_lblLatRtt, "总往返 RTT_total：主机发包起至完整收包止总耗时\nP95：512 窗内 95% 分位时延（最新/最小/平均/最大/P95）");
-            _toolTip.SetToolTip(_lblLatSub, "从机周转 T_turnaround_est：首字节耗时扣除 TX 线上传输后的估算响应周转\nP95：512 窗内 95% 分位时延");
-            tlpLat.Controls.Add(_lblLatSamples, 0, 0);
-            tlpLat.Controls.Add(_lblLatRtt, 0, 1);
-            tlpLat.Controls.Add(_lblLatSub, 0, 2);
+            TableLayoutPanel tlpCards = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+            tlpCards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52f));
+            tlpCards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48f));
+            tlpCards.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            GroupBox gbHealth = new GroupBox { Text = "链路与健康态势", Dock = DockStyle.Fill, Font = _fontRegular, Margin = new Padding(0, 0, 2, 0) };
+            TableLayoutPanel tlpHealth = NewColLayout(new Padding(4, 1, 4, 1), new RowStyle(SizeType.Percent, 34f), new RowStyle(SizeType.Percent, 32f), new RowStyle(SizeType.Percent, 34f));
+            TableLayoutPanel tlpH1 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+            tlpH1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f)); tlpH1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _lblHealthTop = CreateInfoLabel(_fontBold, Color.FromArgb(15, 23, 42));
+            _lblHealthBadge = new Label { AutoSize = true, Font = _fontSmall, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(2, 1, 0, 1), TextAlign = ContentAlignment.MiddleCenter };
+            tlpH1.Controls.Add(_lblHealthTop, 0, 0); tlpH1.Controls.Add(_lblHealthBadge, 1, 0);
+            _lblHealthFrames = CreateInfoLabel(_fontSmall, Color.FromArgb(71, 85, 105));
+            _lblHealthElec = CreateInfoLabel(_fontBold, Color.FromArgb(22, 101, 52));
+            tlpHealth.Controls.Add(tlpH1, 0, 0); tlpHealth.Controls.Add(_lblHealthFrames, 0, 1); tlpHealth.Controls.Add(_lblHealthElec, 0, 2);
+            gbHealth.Controls.Add(tlpHealth);
+
+            GroupBox gbLat = new GroupBox { Text = "通信时延 KPI", Dock = DockStyle.Fill, Font = _fontRegular, Margin = new Padding(2, 0, 0, 0) };
+            TableLayoutPanel tlpLat = NewColLayout(new Padding(4, 1, 4, 1), new RowStyle(SizeType.Percent, 34f), new RowStyle(SizeType.Percent, 33f), new RowStyle(SizeType.Percent, 33f));
+            _lblLatKpiTop = CreateInfoLabel(_fontBold, Color.FromArgb(30, 41, 59));
+            _lblLatKpiRtt = CreateInfoLabel(_fontMono, Color.FromArgb(15, 23, 42));
+            _lblLatKpiSub = CreateInfoLabel(_fontMono, Color.FromArgb(51, 65, 85));
+            tlpLat.Controls.Add(_lblLatKpiTop, 0, 0); tlpLat.Controls.Add(_lblLatKpiRtt, 0, 1); tlpLat.Controls.Add(_lblLatKpiSub, 0, 2);
             gbLat.Controls.Add(tlpLat);
-            root.Controls.Add(gbLat, 0, 0);
+            tlpCards.Controls.Add(gbHealth, 0, 0); tlpCards.Controls.Add(gbLat, 1, 0);
+            _tlpRoot.Controls.Add(tlpCards, 0, 0);
 
-            GroupBox gbTel = new GroupBox { Text = "电池身份与核心遥测", Dock = DockStyle.Fill, Font = _fontRegular };
-            TableLayoutPanel tlpTel = NewColLayout(new Padding(4, 2, 4, 2),
-                new RowStyle(SizeType.Percent, 20f), new RowStyle(SizeType.Percent, 20f),
-                new RowStyle(SizeType.Percent, 20f), new RowStyle(SizeType.Percent, 20f), new RowStyle(SizeType.Percent, 20f));
-            _lblIdLine = CreateInfoLabel(_fontBold, Color.FromArgb(15, 23, 42));
-            _lblVerLine = CreateCopyBox(gbTel.BackColor);
-            _lblVendorLine = CreateCopyBox(gbTel.BackColor);
-            _lblCoreLine = CreateInfoLabel(_fontBold, Color.FromArgb(22, 101, 52));
-            _lblStatusLine = CreateInfoLabel(_fontBold, Color.FromArgb(100, 116, 139));
-            tlpTel.Controls.Add(_lblIdLine, 0, 0); tlpTel.Controls.Add(_lblVerLine, 0, 1);
-            tlpTel.Controls.Add(_lblVendorLine, 0, 2); tlpTel.Controls.Add(_lblCoreLine, 0, 3);
-            tlpTel.Controls.Add(_lblStatusLine, 0, 4);
-            gbTel.Controls.Add(tlpTel);
-            root.Controls.Add(gbTel, 0, 1);
+            _txtIdentity = new TextBox
+            {
+                ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(248, 250, 252),
+                ForeColor = Color.FromArgb(51, 65, 85), Font = _fontSmall, Dock = DockStyle.Fill, TabStop = false, Margin = new Padding(1, 1, 1, 2)
+            };
+            _tlpRoot.Controls.Add(_txtIdentity, 0, 1);
 
             _gridMenu = new ContextMenuStrip();
             ToolStripMenuItem miCopyRow = new ToolStripMenuItem("复制选中行");
@@ -135,35 +112,62 @@ namespace BMS_Protocol_Simulator
             miCopyAll.Click += delegate(object s, EventArgs e) { CopyGridText(_gridMenu.SourceControl as DataGridView, true); };
             _gridMenu.Items.AddRange(new ToolStripItem[] { miCopyRow, miCopyAll });
 
-            TabControl tabs = new TabControl { Dock = DockStyle.Fill, Font = _fontRegular };
+            TabControl tabs = new TabControl { Dock = DockStyle.Fill, Font = _fontRegular, Margin = new Padding(0) };
             TabPage tabCells = new TabPage("逐节电芯电压");
-            TableLayoutPanel tlpCells = NewColLayout(new Padding(0), new RowStyle(SizeType.Absolute, 24f), new RowStyle(SizeType.Percent, 100f));
-            _lblCellSummary = new Label
-            {
-                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = _fontBold,
-                ForeColor = Color.FromArgb(30, 41, 59), Padding = new Padding(4, 0, 0, 0), AutoEllipsis = true
-            };
-            _dgvCells = CreateGrid(new string[] { "节号", "电压(mV)", "电压(V)", "极值标注" }, new float[] { 22f, 26f, 26f, 26f });
-            tlpCells.Controls.Add(_lblCellSummary, 0, 0);
-            tlpCells.Controls.Add(_dgvCells, 0, 1);
+            TableLayoutPanel tlpCells = NewColLayout(new Padding(0), new RowStyle(SizeType.Absolute, 22f), new RowStyle(SizeType.Percent, 100f));
+            _lblCellSummary = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = _fontBold, ForeColor = Color.FromArgb(30, 41, 59), Padding = new Padding(4, 0, 0, 0), AutoEllipsis = true };
+            _dgvCells = CreateGrid(new string[] { "节号", "电压(mV)", "偏离均值(mV)", "极值标注" }, new float[] { 20f, 26f, 28f, 26f });
+            tlpCells.Controls.Add(_lblCellSummary, 0, 0); tlpCells.Controls.Add(_dgvCells, 0, 1);
             tabCells.Controls.Add(tlpCells);
 
             TabPage tabTemps = new TabPage("多路温度探头");
-            _dgvTemps = CreateGrid(new string[] { "探头", "温度(℃)", "状态" }, new float[] { 34f, 33f, 33f });
+            _dgvTemps = CreateGrid(new string[] { "探头", "温度(℃)", "状态" }, new float[] { 46f, 27f, 27f });
             tabTemps.Controls.Add(_dgvTemps);
 
-            TabPage tabRaw = new TabPage("原始寄存器与位图");
-            _dgvRaw = CreateGrid(new string[] { "类别", "键名", "原始值", "说明" }, new float[] { 16f, 30f, 26f, 28f });
-            tabRaw.Controls.Add(_dgvRaw);
+            TabPage tabRaw = new TabPage("协议明细与寄存器");
+            tabRaw.Controls.Add(BuildDetailTabContent());
 
-            tabs.TabPages.AddRange(new TabPage[] { tabCells, tabTemps, tabRaw });
-            root.Controls.Add(tabs, 0, 2);
-            this.Controls.Add(root);
+            TabPage tabLat = new TabPage("通信时延详情");
+            _dgvLatency = CreateGrid(new string[] { "时延维度", "最新(ms)", "平均(ms)", "P95 / 范围" }, new float[] { 36f, 16f, 16f, 32f });
+            tabLat.Controls.Add(_dgvLatency);
+
+            tabs.TabPages.AddRange(new TabPage[] { tabCells, tabTemps, tabRaw, tabLat });
+            _tlpRoot.Controls.Add(tabs, 0, 2);
+            this.Controls.Add(_tlpRoot);
+        }
+
+        private Control BuildDetailTabContent()
+        {
+            TableLayoutPanel tlp = NewColLayout(new Padding(0), new RowStyle(SizeType.Absolute, 52f), new RowStyle(SizeType.Percent, 100f));
+            TableLayoutPanel bar = NewColLayout(new Padding(3, 2, 3, 2), new RowStyle(SizeType.Absolute, 24f), new RowStyle(SizeType.Absolute, 24f));
+
+            TableLayoutPanel row1 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+            row1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122f)); row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            _cboDetailGroup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Font = _fontSmall, Dock = DockStyle.Fill, Margin = new Padding(0, 1, 4, 1) };
+            _cboDetailGroup.Items.AddRange(DashboardFieldCatalog.DetailGroups);
+            _cboDetailGroup.SelectedIndex = 0;
+            _cboDetailGroup.SelectedIndexChanged += delegate(object s, EventArgs e) { if (!_suppressDetailEvents) RefreshDetailGrid(); };
+            _txtDetailSearch = new TextBox { Font = _fontSmall, Dock = DockStyle.Fill, Margin = new Padding(0, 1, 0, 1) };
+            _toolTip.SetToolTip(_txtDetailSearch, "按项目名称、解析值或原始寄存器键名实时过滤");
+            _txtDetailSearch.TextChanged += delegate(object s, EventArgs e) { if (!_suppressDetailEvents) RefreshDetailGrid(); };
+            row1.Controls.Add(_cboDetailGroup, 0, 0); row1.Controls.Add(_txtDetailSearch, 1, 0);
+
+            TableLayoutPanel row2 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+            row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            _chkHideUnsupported = new CheckBox { Text = "隐藏未支持(0xFFFF)", Checked = true, AutoSize = true, Font = _fontSmall, Margin = new Padding(0, 3, 8, 0) };
+            _chkHideUnsupported.CheckedChanged += delegate(object s, EventArgs e) { if (!_suppressDetailEvents) RefreshDetailGrid(); };
+            _lblDetailCount = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, Font = _fontSmall, ForeColor = Color.FromArgb(71, 85, 105), AutoEllipsis = true };
+            row2.Controls.Add(_chkHideUnsupported, 0, 0); row2.Controls.Add(_lblDetailCount, 1, 0);
+
+            bar.Controls.Add(row1, 0, 0); bar.Controls.Add(row2, 0, 1);
+            _dgvRaw = CreateGrid(new string[] { "分组", "项目", "解析值", "原始键/值" }, new float[] { 18f, 26f, 34f, 22f });
+            tlp.Controls.Add(bar, 0, 0); tlp.Controls.Add(_dgvRaw, 0, 1);
+            return tlp;
         }
 
         private static TableLayoutPanel NewColLayout(Padding pad, params RowStyle[] rows)
         {
-            TableLayoutPanel tlp = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = rows.Length, Padding = pad };
+            TableLayoutPanel tlp = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = rows.Length, Padding = pad, Margin = new Padding(0) };
             for (int i = 0; i < rows.Length; i++) tlp.RowStyles.Add(rows[i]);
             return tlp;
         }
@@ -173,168 +177,164 @@ namespace BMS_Protocol_Simulator
             return new Label { Dock = DockStyle.Fill, Font = font, ForeColor = foreColor, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Margin = new Padding(0) };
         }
 
-        private TextBox CreateCopyBox(Color backColor)
-        {
-            return new TextBox
-            {
-                ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = backColor,
-                ForeColor = Color.FromArgb(51, 65, 85), Font = _fontRegular,
-                TabStop = false, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0)
-            };
-        }
-
         private BufferedDataGridView CreateGrid(string[] headers, float[] weights)
         {
-            BufferedDataGridView grid = new BufferedDataGridView();
-            grid.Dock = DockStyle.Fill;
-            grid.Font = _fontSmall;
-            grid.ContextMenuStrip = _gridMenu;
+            BufferedDataGridView grid = new BufferedDataGridView { Dock = DockStyle.Fill, Font = _fontSmall, ContextMenuStrip = _gridMenu };
             grid.ColumnHeadersDefaultCellStyle.Font = _fontSmall;
             grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(241, 245, 249);
             grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(30, 41, 59);
             grid.CellMouseDown += delegate(object s, DataGridViewCellMouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Right && e.RowIndex >= 0)
-                {
-                    grid.ClearSelection();
-                    grid.Rows[e.RowIndex].Selected = true;
-                }
+                if (e.Button == MouseButtons.Right && e.RowIndex >= 0) { grid.ClearSelection(); grid.Rows[e.RowIndex].Selected = true; }
             };
             for (int i = 0; i < headers.Length; i++)
-            {
-                DataGridViewTextBoxColumn col = new DataGridViewTextBoxColumn();
-                col.HeaderText = headers[i];
-                col.SortMode = DataGridViewColumnSortMode.NotSortable;
-                col.FillWeight = weights[i];
-                grid.Columns.Add(col);
-            }
+                grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = headers[i], SortMode = DataGridViewColumnSortMode.NotSortable, FillWeight = weights[i] });
             return grid;
         }
 
-        private static string FmtMs(double v) { return FmtMs(v, "F2"); }
-        private static string FmtMs(double v, string fmt)
-        {
-            return (double.IsNaN(v) || double.IsInfinity(v)) ? "--" : v.ToString(fmt, CultureInfo.InvariantCulture);
-        }
+        public static string FormatNullableDouble(double? value, string format, string suffix) { return DashboardFieldCatalog.FormatNullableDouble(value, format, suffix); }
+        public static string FormatLatencyLine(LatencyStatsSnapshot latency) { return DashboardFieldCatalog.FormatLatencyLine(latency); }
 
-        public static string FormatNullableDouble(double? value, string format, string suffix)
+        public void SetDetailFilter(string group, string keyword, bool hideUnsupported)
         {
-            if (!value.HasValue || double.IsNaN(value.Value) || double.IsInfinity(value.Value))
+            _suppressDetailEvents = true;
+            try
             {
-                return "--";
+                if (_cboDetailGroup != null)
+                {
+                    int idx = string.IsNullOrEmpty(group) ? 0 : _cboDetailGroup.Items.IndexOf(group);
+                    _cboDetailGroup.SelectedIndex = idx >= 0 ? idx : 0;
+                }
+                if (_txtDetailSearch != null) _txtDetailSearch.Text = keyword ?? "";
+                if (_chkHideUnsupported != null) _chkHideUnsupported.Checked = hideUnsupported;
             }
-            string fmt = string.IsNullOrEmpty(format) ? "F2" : format;
-            return value.Value.ToString(fmt, CultureInfo.InvariantCulture) + (suffix ?? "");
-        }
-
-        public static string FormatLatencyLine(LatencyStatsSnapshot latency)
-        {
-            if (latency.SampleCount <= 0)
-            {
-                return "样本: 0 | 总往返 RTT_total: -- | 首字节 T_first_raw: -- | 从机周转 T_turnaround_est: -- | 帧宽 T_frame: --";
-            }
-            return string.Format(CultureInfo.InvariantCulture,
-                "样本:{0} | 总往返 RTT_total:{1}ms(均{2}/P95 {3}) | 首字节 T_first_raw:{4}ms | 从机周转 T_turnaround_est:{5}ms | 帧宽 T_frame:{6}ms",
-                latency.SampleCount, FmtMs(latency.LastRttMs, "F1"), FmtMs(latency.AvgRttMs, "F1"), FmtMs(latency.P95RttMs, "F1"),
-                FmtMs(latency.LastFirstRawMs, "F1"), FmtMs(latency.LastTurnaroundEstMs, "F1"), FmtMs(latency.LastFrameMs, "F1"));
+            finally { _suppressDetailEvents = false; }
+            RefreshDetailGrid();
         }
 
         public void UpdateData(MasterTelemetrySnapshot snapshot, LatencyStatsSnapshot latency)
         {
-            UpdateLatencySection(latency);
-            if (snapshot == null || !snapshot.HasAnyTelemetry)
-            {
-                UpdateEmptyTelemetry(snapshot);
-                return;
-            }
+            _lastSnapshot = snapshot;
+            _lastLatency = latency;
+            UpdateLatencyCardsAndGrid(latency);
+            if (snapshot == null || !snapshot.HasAnyTelemetry) { UpdateEmptyTelemetry(snapshot); return; }
 
-            string proto = string.IsNullOrEmpty(snapshot.ProtocolName) ? "--" : snapshot.ProtocolName;
+            string proto = ShortProtocolName(snapshot.ProtocolName);
             string idStr = snapshot.TargetId.HasValue ? snapshot.TargetId.Value.ToString(CultureInfo.InvariantCulture) : "--";
-            SetTextIfChanged(_lblIdLine, string.Format(CultureInfo.InvariantCulture,
-                "协议: {0}  |  ID: {1}  |  成功帧: {2}  |  异常帧: {3}",
-                proto, idStr, snapshot.SuccessfulFrames, snapshot.ExceptionFrames));
+            string cellStr = snapshot.CellCount.HasValue ? (" · " + snapshot.CellCount.Value.ToString(CultureInfo.InvariantCulture) + "S") : "";
+            SetTextIfChanged(_lblHealthTop, proto + " · ID " + idStr + cellStr);
 
-            SetTextIfChanged(_lblVerLine, string.Format(CultureInfo.InvariantCulture,
-                "SN: {0}  |  FW: {1}  |  HW: {2}",
-                StrOrDash(snapshot.SerialNumber), StrOrDash(snapshot.FirmwareVersion), StrOrDash(snapshot.HardwareVersion)));
+            List<string> prots, warns;
+            DashboardFieldCatalog.GetActiveIssueNames(snapshot, out prots, out warns);
+            Color badgeBack, badgeFore, elecFore;
+            string badgeText;
+            if (prots.Count > 0) { badgeText = "保护 " + prots.Count; badgeBack = ColorHiBack; badgeFore = ColorHiFore; elecFore = ColorHiFore; }
+            else if (warns.Count > 0) { badgeText = "告警 " + warns.Count; badgeBack = Color.FromArgb(254, 243, 199); badgeFore = Color.FromArgb(180, 83, 9); elecFore = Color.FromArgb(180, 83, 9); }
+            else { badgeText = "正常"; badgeBack = Color.FromArgb(220, 252, 231); badgeFore = Color.FromArgb(22, 101, 52); elecFore = Color.FromArgb(22, 101, 52); }
 
-            SetTextIfChanged(_lblVendorLine, string.Format(CultureInfo.InvariantCulture,
-                "厂商/型号: {0} / {1}  |  串数: {2}",
-                StrOrDash(snapshot.ManufacturerName), StrOrDash(snapshot.BatteryModel),
-                snapshot.CellCount.HasValue ? snapshot.CellCount.Value.ToString(CultureInfo.InvariantCulture) + "S" : "--"));
+            SetTextIfChanged(_lblHealthBadge, badgeText);
+            if (_lblHealthBadge.BackColor != badgeBack) _lblHealthBadge.BackColor = badgeBack;
+            if (_lblHealthBadge.ForeColor != badgeFore) _lblHealthBadge.ForeColor = badgeFore;
+            if (_lblHealthElec.ForeColor != elecFore) _lblHealthElec.ForeColor = elecFore;
 
-            SetTextIfChanged(_lblCoreLine, string.Format(CultureInfo.InvariantCulture,
-                "总压: {0}  |  电流: {1}  |  温度: {2}  |  SOC: {3}  |  SOH: {4}",
-                FormatNullableDouble(snapshot.Voltage, "F2", "V"),
-                FormatNullableDouble(snapshot.Current, "F2", "A"),
-                FormatNullableDouble(snapshot.Temperature, "F1", "℃"),
-                FormatNullableDouble(snapshot.SOC, "F1", "%"),
-                FormatNullableDouble(snapshot.SOH, "F0", "%")));
+            string tip = (prots.Count > 0 ? ("保护: " + string.Join("、", prots.ToArray())) : "") +
+                         (prots.Count > 0 && warns.Count > 0 ? "\n" : "") +
+                         (warns.Count > 0 ? ("告警: " + string.Join("、", warns.ToArray())) : "");
+            _toolTip.SetToolTip(_lblHealthBadge, string.IsNullOrEmpty(tip) ? "当前无保护或告警触发" : tip);
 
-            int warnCnt = CountTrue(snapshot.WarnSingleOverVolt, snapshot.WarnSingleUnderVolt, snapshot.WarnGlobalOverVolt,
-                snapshot.WarnGlobalUnderVolt, snapshot.WarnOverCurrent, snapshot.WarnHighTemp,
-                snapshot.WarnLowTemp, snapshot.WarnVoltDiff, snapshot.WarnLowCapacity);
-            int protCnt = CountTrue(snapshot.ProtOverVolt, snapshot.ProtUnderVolt, snapshot.ProtOverCurrent,
-                snapshot.ProtShortCircuit, snapshot.ProtHighTemp, snapshot.ProtUnderTemp,
-                snapshot.ProtSystemFault, snapshot.ProtSoftStart);
-            Color stateColor = protCnt > 0 ? Color.FromArgb(185, 28, 28)
-                : (warnCnt > 0 ? Color.FromArgb(180, 83, 9) : Color.FromArgb(22, 101, 52));
-            _lblCoreLine.ForeColor = stateColor;
-            _lblStatusLine.ForeColor = stateColor;
-            SetTextIfChanged(_lblStatusLine, string.Format(CultureInfo.InvariantCulture,
-                "状态: {0}  |  充/放使能: {1} / {2}  |  告警: {3}  |  保护: {4}",
-                protCnt > 0 ? "保护跳闸" : (warnCnt > 0 ? "存在告警" : "正常"),
-                BoolText(snapshot.StatusChargeEnable), BoolText(snapshot.StatusDischargeEnable), warnCnt, protCnt));
+            SetTextIfChanged(_lblHealthFrames, string.Format(CultureInfo.InvariantCulture,
+                "帧:{0}/异常:{1}  充:{2} 放:{3}",
+                snapshot.SuccessfulFrames, snapshot.ExceptionFrames, BoolText(snapshot.StatusChargeEnable), BoolText(snapshot.StatusDischargeEnable)));
+            SetTextIfChanged(_lblHealthElec, string.Format(CultureInfo.InvariantCulture,
+                "{0} · {1} · SOC {2} · {3}",
+                FormatNullableDouble(snapshot.Voltage, "F2", "V"), FormatNullableDouble(snapshot.Current, "F2", "A"),
+                FormatNullableDouble(snapshot.SOC, "F1", "%"), FormatNullableDouble(snapshot.Temperature, "F1", "℃")));
 
+            UpdateIdentityBar(snapshot);
             UpdateCellsGrid(snapshot.CellVoltagesMv);
-            UpdateTempsGrid(snapshot.TemperaturesC);
-            UpdateRawGrid(snapshot);
+            UpdateTempsGrid(snapshot);
+            RefreshDetailGrid();
         }
 
         public void ClearDisplay()
         {
-            UpdateLatencySection(new LatencyStatsSnapshot());
+            _lastSnapshot = null;
+            _lastLatency = new LatencyStatsSnapshot();
+            UpdateLatencyCardsAndGrid(_lastLatency);
             UpdateEmptyTelemetry(null);
         }
 
-        private void UpdateLatencySection(LatencyStatsSnapshot lat)
+        private void UpdateIdentityBar(MasterTelemetrySnapshot s)
         {
+            List<string> parts = new List<string>();
+            if (!string.IsNullOrEmpty(s.SerialNumber)) parts.Add("SN:" + s.SerialNumber);
+            if (!string.IsNullOrEmpty(s.FirmwareVersion)) parts.Add("FW:" + s.FirmwareVersion);
+            if (!string.IsNullOrEmpty(s.HardwareVersion)) parts.Add("HW:" + s.HardwareVersion);
+            if (!string.IsNullOrEmpty(s.ManufacturerName)) parts.Add("厂商:" + s.ManufacturerName);
+            if (!string.IsNullOrEmpty(s.BatteryModel)) parts.Add("型号:" + s.BatteryModel);
+            if (parts.Count > 0) SetIdentityRow(24f, string.Join("  |  ", parts.ToArray()), Color.FromArgb(51, 65, 85));
+            else SetIdentityRow(24f, "身份信息未采集（可切换顶部「全量」轮询档位获取 SN / FW / HW）", Color.FromArgb(148, 163, 184));
+        }
+
+        private void SetIdentityRow(float height, string text, Color foreColor)
+        {
+            if (_tlpRoot != null && Math.Abs(_tlpRoot.RowStyles[1].Height - height) > 0.1f) _tlpRoot.RowStyles[1].Height = height;
+            if (_txtIdentity != null)
+            {
+                SetTextIfChanged(_txtIdentity, text);
+                if (_txtIdentity.ForeColor != foreColor) _txtIdentity.ForeColor = foreColor;
+            }
+        }
+
+        private void UpdateLatencyCardsAndGrid(LatencyStatsSnapshot lat)
+        {
+            List<string> keys = new List<string> { "RTT", "FIRST", "TURN", "FRAME" };
+            List<string[]> rows = new List<string[]>();
             if (lat.SampleCount <= 0)
             {
-                SetTextIfChanged(_lblLatSamples, "样本数: 0 (窗: 0/512)  |  首字节 T_first_raw: -- ms  |  帧宽 T_frame: -- ms");
-                SetTextIfChanged(_lblLatRtt, "总往返 RTT_total (最新/最小/平均/最大/P95): -- / -- / -- / -- / -- ms");
-                SetTextIfChanged(_lblLatSub, "从机周转 T_turnaround_est (最新/平均/P95): -- / -- / -- ms");
-                return;
+                SetTextIfChanged(_lblLatKpiTop, "样本: 0 (窗: 0/512)");
+                SetTextIfChanged(_lblLatKpiRtt, "RTT: -- ms  |  P95: -- ms");
+                SetTextIfChanged(_lblLatKpiSub, "周转: -- ms (P95 --)  |  帧宽: --");
+                _toolTip.SetToolTip(_lblLatKpiTop, "512 滑动窗通信时延统计");
+                rows.Add(new string[] { "总往返 (RTT_total)", "--", "--", "--" });
+                rows.Add(new string[] { "首字节 (T_first_raw)", "--", "--", "--" });
+                rows.Add(new string[] { "从机周转 (T_turnaround_est)", "--", "--", "--" });
+                rows.Add(new string[] { "帧宽 (T_frame)", "--", "--", "--" });
             }
-            SetTextIfChanged(_lblLatSamples, string.Format(CultureInfo.InvariantCulture,
-                "样本数: {0} (窗: {1}/512)  |  首字节 T_first_raw: {2} ms  |  帧宽 T_frame: {3} ms",
-                lat.SampleCount, lat.WindowCount, FmtMs(lat.LastFirstRawMs), FmtMs(lat.LastFrameMs)));
-            SetTextIfChanged(_lblLatRtt, string.Format(CultureInfo.InvariantCulture,
-                "总往返 RTT_total (最新/最小/平均/最大/P95): {0} / {1} / {2} / {3} / {4} ms",
-                FmtMs(lat.LastRttMs), FmtMs(lat.MinRttMs), FmtMs(lat.AvgRttMs), FmtMs(lat.MaxRttMs), FmtMs(lat.P95RttMs)));
-            SetTextIfChanged(_lblLatSub, string.Format(CultureInfo.InvariantCulture,
-                "从机周转 T_turnaround_est (最新/平均/P95): {0} / {1} / {2} ms",
-                FmtMs(lat.LastTurnaroundEstMs), FmtMs(lat.AvgTurnaroundEstMs), FmtMs(lat.P95TurnaroundEstMs)));
+            else
+            {
+                SetTextIfChanged(_lblLatKpiTop, string.Format(CultureInfo.InvariantCulture, "样本: {0} (窗: {1}/512)", lat.SampleCount, lat.WindowCount));
+                SetTextIfChanged(_lblLatKpiRtt, string.Format(CultureInfo.InvariantCulture, "RTT: {0} ms  |  P95: {1} ms", DashboardFieldCatalog.FmtMs(lat.LastRttMs, "F1"), DashboardFieldCatalog.FmtMs(lat.P95RttMs, "F1")));
+                SetTextIfChanged(_lblLatKpiSub, string.Format(CultureInfo.InvariantCulture, "周转: {0} ms (P95 {1})  |  帧宽: {2}", DashboardFieldCatalog.FmtMs(lat.LastTurnaroundEstMs, "F1"), DashboardFieldCatalog.FmtMs(lat.P95TurnaroundEstMs, "F1"), DashboardFieldCatalog.FmtMs(lat.LastFrameMs, "F1")));
+                _toolTip.SetToolTip(_lblLatKpiTop, string.Format(CultureInfo.InvariantCulture, "RTT_total 最小/平均/最大/P95: {0}/{1}/{2}/{3} ms\n首字节: {4} ms | 周转P95: {5} ms | 帧宽: {6} ms",
+                    DashboardFieldCatalog.FmtMs(lat.MinRttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.AvgRttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.MaxRttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.P95RttMs, "F2"),
+                    DashboardFieldCatalog.FmtMs(lat.LastFirstRawMs, "F2"), DashboardFieldCatalog.FmtMs(lat.P95TurnaroundEstMs, "F2"), DashboardFieldCatalog.FmtMs(lat.LastFrameMs, "F2")));
+                rows.Add(new string[] { "总往返 (RTT_total)", DashboardFieldCatalog.FmtMs(lat.LastRttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.AvgRttMs, "F2"),
+                    string.Format(CultureInfo.InvariantCulture, "{0} ({1}~{2})", DashboardFieldCatalog.FmtMs(lat.P95RttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.MinRttMs, "F2"), DashboardFieldCatalog.FmtMs(lat.MaxRttMs, "F2")) });
+                rows.Add(new string[] { "首字节 (T_first_raw)", DashboardFieldCatalog.FmtMs(lat.LastFirstRawMs, "F2"), "--", "--" });
+                rows.Add(new string[] { "从机周转 (T_turnaround_est)", DashboardFieldCatalog.FmtMs(lat.LastTurnaroundEstMs, "F2"), DashboardFieldCatalog.FmtMs(lat.AvgTurnaroundEstMs, "F2"), DashboardFieldCatalog.FmtMs(lat.P95TurnaroundEstMs, "F2") });
+                rows.Add(new string[] { "帧宽 (T_frame)", DashboardFieldCatalog.FmtMs(lat.LastFrameMs, "F2"), "--", "--" });
+            }
+            SyncGridRows(_dgvLatency, _latSync, keys, rows);
         }
 
         private void UpdateEmptyTelemetry(MasterTelemetrySnapshot snap)
         {
-            string proto = (snap != null && !string.IsNullOrEmpty(snap.ProtocolName)) ? snap.ProtocolName : "--";
+            string proto = (snap != null && !string.IsNullOrEmpty(snap.ProtocolName)) ? ShortProtocolName(snap.ProtocolName) : "--";
             string idStr = (snap != null && snap.TargetId.HasValue) ? snap.TargetId.Value.ToString(CultureInfo.InvariantCulture) : "--";
-            long ok = snap != null ? snap.SuccessfulFrames : 0;
-            long err = snap != null ? snap.ExceptionFrames : 0;
-            SetTextIfChanged(_lblIdLine, string.Format(CultureInfo.InvariantCulture,
-                "协议: {0}  |  ID: {1}  |  成功帧: {2}  |  异常帧: {3}", proto, idStr, ok, err));
-            SetTextIfChanged(_lblVerLine, "SN: --  |  FW: --  |  HW: --");
-            SetTextIfChanged(_lblVendorLine, "厂商/型号: -- / --  |  串数: --");
-            SetTextIfChanged(_lblCoreLine, "总压: --  |  电流: --  |  温度: --  |  SOC: --  |  SOH: --");
-            Color idleColor = Color.FromArgb(100, 116, 139);
-            _lblCoreLine.ForeColor = idleColor;
-            _lblStatusLine.ForeColor = idleColor;
-            SetTextIfChanged(_lblStatusLine, "状态: 无遥测数据  |  充/放使能: -- / --  |  告警: --  |  保护: --");
+            SetTextIfChanged(_lblHealthTop, proto + " · ID " + idStr);
+            SetTextIfChanged(_lblHealthBadge, "待机");
+            Color idleBg = Color.FromArgb(226, 232, 240), idleFg = Color.FromArgb(100, 116, 139);
+            if (_lblHealthBadge.BackColor != idleBg) _lblHealthBadge.BackColor = idleBg;
+            if (_lblHealthBadge.ForeColor != idleFg) _lblHealthBadge.ForeColor = idleFg;
+            if (_lblHealthElec.ForeColor != idleFg) _lblHealthElec.ForeColor = idleFg;
+            SetTextIfChanged(_lblHealthFrames, string.Format(CultureInfo.InvariantCulture, "帧:{0}/异常:{1}  充:-- 放:--", snap != null ? snap.SuccessfulFrames : 0, snap != null ? snap.ExceptionFrames : 0));
+            SetTextIfChanged(_lblHealthElec, "-- V · -- A · SOC --% · -- ℃");
+            _toolTip.SetToolTip(_lblHealthBadge, "尚未收到有效遥测");
+            SetIdentityRow(0f, "", idleFg);
             UpdateCellsGrid(null);
             UpdateTempsGrid(null);
-            UpdateRawGrid(null);
+            RefreshDetailGrid();
         }
 
         private void UpdateCellsGrid(ushort[] cells)
@@ -344,56 +344,82 @@ namespace BMS_Protocol_Simulator
             if (cells == null || cells.Length == 0)
             {
                 SetTextIfChanged(_lblCellSummary, "Max: -- mV  |  Min: -- mV  |  ΔV: -- mV");
-                SyncGridRows(_dgvCells, _cellRows, keys, rows);
+                SyncGridRows(_dgvCells, _cellSync, keys, rows);
                 return;
             }
-
-            ushort minMv = ushort.MaxValue;
-            ushort maxMv = ushort.MinValue;
+            ushort minMv = ushort.MaxValue, maxMv = ushort.MinValue;
+            long sum = 0; int validCnt = 0;
             for (int i = 0; i < cells.Length; i++)
             {
-                if (cells[i] < minMv) minMv = cells[i];
-                if (cells[i] > maxMv) maxMv = cells[i];
+                ushort mv = cells[i];
+                if (mv == 0 || mv == 0xFFFF) continue;
+                validCnt++; sum += mv;
+                if (mv < minMv) minMv = mv;
+                if (mv > maxMv) maxMv = mv;
             }
-            SetTextIfChanged(_lblCellSummary, string.Format(CultureInfo.InvariantCulture,
-                "Max: {0} mV  |  Min: {1} mV  |  ΔV: {2} mV  ({3} 串)",
-                maxMv, minMv, maxMv - minMv, cells.Length));
+            double avgMv = validCnt > 0 ? (double)sum / validCnt : 0.0;
+            SetTextIfChanged(_lblCellSummary, validCnt > 0
+                ? string.Format(CultureInfo.InvariantCulture, "Max: {0} mV  |  Min: {1} mV  |  ΔV: {2} mV  |  均值: {3:F0} mV  ({4} 串)", maxMv, minMv, maxMv - minMv, avgMv, cells.Length)
+                : string.Format(CultureInfo.InvariantCulture, "Max: -- mV  |  Min: -- mV  |  ΔV: -- mV  ({0} 串)", cells.Length));
 
             for (int i = 0; i < cells.Length; i++)
             {
                 ushort mv = cells[i];
-                string tag = (mv == maxMv && mv == minMv) ? "Max / Min" : (mv == maxMv ? "Max" : (mv == minMv ? "Min" : ""));
                 keys.Add(string.Format(CultureInfo.InvariantCulture, "C{0:D3}", i + 1));
-                rows.Add(new string[]
+                if (mv == 0 || mv == 0xFFFF)
                 {
-                    "#" + (i + 1).ToString(CultureInfo.InvariantCulture),
-                    mv.ToString(CultureInfo.InvariantCulture),
-                    (mv / 1000.0).ToString("F3", CultureInfo.InvariantCulture),
-                    tag
-                });
-            }
-            SyncGridRows(_dgvCells, _cellRows, keys, rows);
-            ApplyGridHighlights(keys, _cellRows, rows, 3, "Max", "Min");
-        }
-
-        private void UpdateTempsGrid(double[] temps)
-        {
-            List<string> keys = new List<string>();
-            List<string[]> rows = new List<string[]>();
-            if (temps != null)
-            {
-                for (int i = 0; i < temps.Length; i++)
+                    rows.Add(new string[] { "#" + (i + 1).ToString(CultureInfo.InvariantCulture), "--", "--", "未支持" });
+                }
+                else
                 {
-                    double t = temps[i];
-                    bool invalid = double.IsNaN(t) || double.IsInfinity(t);
-                    string state = invalid ? "无效" : ((t >= 60.0) ? "偏高" : ((t <= 0.0) ? "偏低" : "正常"));
-                    keys.Add(string.Format(CultureInfo.InvariantCulture, "T{0:D3}", i + 1));
-                    rows.Add(new string[] { "NTC #" + (i + 1).ToString(CultureInfo.InvariantCulture), invalid ? "--" : t.ToString("F1", CultureInfo.InvariantCulture), state });
+                    int delta = (int)Math.Round(mv - avgMv);
+                    string deltaStr = delta == 0 ? "0" : (delta > 0 ? "+" + delta.ToString(CultureInfo.InvariantCulture) : delta.ToString(CultureInfo.InvariantCulture));
+                    string tag = (mv == maxMv && mv == minMv) ? "Max / Min" : (mv == maxMv ? "Max" : (mv == minMv ? "Min" : ""));
+                    rows.Add(new string[] { "#" + (i + 1).ToString(CultureInfo.InvariantCulture), mv.ToString(CultureInfo.InvariantCulture), deltaStr, tag });
                 }
             }
-            SyncGridRows(_dgvTemps, _tempRows, keys, rows);
-            ApplyGridHighlights(keys, _tempRows, rows, 2, "偏高", "偏低");
+            SyncGridRows(_dgvCells, _cellSync, keys, rows);
+            ApplyGridHighlights(keys, _cellSync.Map, rows, 3, "Max", "Min");
         }
+
+        private void UpdateTempsGrid(MasterTelemetrySnapshot snap)
+        {
+            List<DashboardTempEntry> entries = DashboardFieldCatalog.BuildTemperatureEntries(snap);
+            List<string> keys = new List<string>(entries.Count);
+            List<string[]> rows = new List<string[]>(entries.Count);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                keys.Add(entries[i].RowKey);
+                rows.Add(new string[] { entries[i].ProbeName, entries[i].DisplayValue, entries[i].StateText });
+            }
+            SyncGridRows(_dgvTemps, _tempSync, keys, rows);
+            ApplyGridHighlights(keys, _tempSync.Map, rows, 2, "偏高", "偏低");
+        }
+
+        private void RefreshDetailGrid()
+        {
+            List<DashboardDetailRow> all = DashboardFieldCatalog.BuildDetailRows(_lastSnapshot);
+            string grp = (_cboDetailGroup != null && _cboDetailGroup.SelectedItem != null) ? _cboDetailGroup.SelectedItem.ToString() : "全部分组";
+            string kw = (_txtDetailSearch != null) ? _txtDetailSearch.Text.Trim() : "";
+            bool hideUnsup = (_chkHideUnsupported == null || _chkHideUnsupported.Checked);
+
+            List<string> keys = new List<string>();
+            List<string[]> rows = new List<string[]>();
+            int hiddenCnt = 0;
+            for (int i = 0; i < all.Count; i++)
+            {
+                DashboardDetailRow r = all[i];
+                if (hideUnsup && r.IsUnsupported) { hiddenCnt++; continue; }
+                if (!string.Equals(grp, "全部分组", StringComparison.Ordinal) && !string.Equals(r.Group, grp, StringComparison.Ordinal)) continue;
+                if (kw.Length > 0 && !ContainsCI(r.DisplayName, kw) && !ContainsCI(r.DisplayValue, kw) && !ContainsCI(r.RawRef, kw) && !ContainsCI(r.Group, kw)) continue;
+                keys.Add(r.RowKey);
+                rows.Add(new string[] { r.Group, r.DisplayName, r.DisplayValue, r.RawRef });
+            }
+            SyncGridRows(_dgvRaw, _rawSync, keys, rows);
+            SetTextIfChanged(_lblDetailCount, string.Format(CultureInfo.InvariantCulture, "显示 {0}/{1} 项 (已隐藏 {2} 项)", keys.Count, all.Count, hiddenCnt));
+        }
+
+        private static bool ContainsCI(string s, string kw) { return !string.IsNullOrEmpty(s) && s.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0; }
 
         private static void ApplyGridHighlights(List<string> keys, Dictionary<string, DataGridViewRow> map, List<string[]> rows, int colIdx, string hiTag, string loTag)
         {
@@ -402,68 +428,68 @@ namespace BMS_Protocol_Simulator
                 DataGridViewRow row;
                 if (!map.TryGetValue(keys[i], out row) || row == null) continue;
                 string tag = rows[i][colIdx];
+                Color back = SystemColors.Window, fore = SystemColors.ControlText;
+                if (tag == hiTag) { back = ColorHiBack; fore = ColorHiFore; }
+                else if (tag == loTag) { back = ColorLoBack; fore = ColorLoFore; }
                 DataGridViewCellStyle st = row.DefaultCellStyle;
-                if (tag == hiTag) { st.BackColor = Color.FromArgb(254, 226, 226); st.ForeColor = Color.FromArgb(185, 28, 28); }
-                else if (tag == loTag) { st.BackColor = Color.FromArgb(219, 234, 254); st.ForeColor = Color.FromArgb(29, 78, 216); }
-                else { st.BackColor = SystemColors.Window; st.ForeColor = SystemColors.ControlText; }
+                if (st.BackColor != back) st.BackColor = back;
+                if (st.ForeColor != fore) st.ForeColor = fore;
             }
         }
 
-        private void UpdateRawGrid(MasterTelemetrySnapshot snap)
-        {
-            List<string> keys = new List<string>();
-            List<string[]> rows = new List<string[]>();
-            if (snap != null)
-            {
-                foreach (string k in SortedKeys(snap.RawRegisters))
-                {
-                    ushort v = snap.RawRegisters[k];
-                    keys.Add("R:" + k);
-                    rows.Add(new string[] { "寄存器", k, string.Format(CultureInfo.InvariantCulture, "0x{0:X4} ({0})", v), "无符号/有符号: " + ((short)v).ToString(CultureInfo.InvariantCulture) });
-                }
-                foreach (string k in SortedKeys(snap.RawBitmaps)) { keys.Add("B:" + k); rows.Add(new string[] { "位图", k, snap.RawBitmaps[k] ?? "", "原始状态字" }); }
-                foreach (string k in SortedKeys(snap.ExtraFields)) { keys.Add("E:" + k); rows.Add(new string[] { "扩展", k, snap.ExtraFields[k] ?? "", "协议扩展字段" }); }
-            }
-            SyncGridRows(_dgvRaw, _rawRows, keys, rows);
-        }
-
-        private static List<string> SortedKeys<T>(Dictionary<string, T> dict)
-        {
-            List<string> keys = dict != null ? new List<string>(dict.Keys) : new List<string>();
-            keys.Sort(StringComparer.OrdinalIgnoreCase);
-            return keys;
-        }
-
-        private static void SyncGridRows(DataGridView grid, Dictionary<string, DataGridViewRow> map, List<string> keys, List<string[]> rowsData)
+        private static void SyncGridRows(DataGridView grid, GridSyncState state, List<string> keys, List<string[]> rowsData)
         {
             if (grid == null || grid.IsDisposed) return;
-            HashSet<string> active = new HashSet<string>(keys, StringComparer.Ordinal);
-            List<string> stale = new List<string>();
-            foreach (string k in map.Keys) { if (!active.Contains(k)) stale.Add(k); }
-            for (int i = 0; i < stale.Count; i++)
+            bool sameOrder = (keys.Count == state.KeyOrder.Count);
+            if (sameOrder)
             {
-                DataGridViewRow oldRow = map[stale[i]];
-                map.Remove(stale[i]);
-                if (oldRow != null && oldRow.DataGridView == grid) grid.Rows.Remove(oldRow);
-            }
-            for (int i = 0; i < keys.Count; i++)
-            {
-                DataGridViewRow row;
-                string[] vals = rowsData[i];
-                if (!map.TryGetValue(keys[i], out row) || row == null || row.DataGridView != grid)
+                for (int i = 0; i < keys.Count; i++)
                 {
-                    map[keys[i]] = grid.Rows[grid.Rows.Add(vals)];
-                }
-                else
-                {
-                    int colCount = Math.Min(vals.Length, row.Cells.Count);
-                    for (int c = 0; c < colCount; c++)
-                    {
-                        string prev = row.Cells[c].Value != null ? row.Cells[c].Value.ToString() : "";
-                        if (!string.Equals(prev, vals[c], StringComparison.Ordinal)) row.Cells[c].Value = vals[c];
-                    }
+                    if (!string.Equals(keys[i], state.KeyOrder[i], StringComparison.Ordinal)) { sameOrder = false; break; }
                 }
             }
+
+            if (sameOrder) { for (int i = 0; i < keys.Count; i++) UpdateRowCellsInPlace(state.Map[keys[i]], rowsData[i]); return; }
+            string selectedKey = grid.SelectedRows.Count > 0 ? grid.SelectedRows[0].Tag as string : null;
+            int firstVisible = grid.FirstDisplayedScrollingRowIndex;
+            bool lockDraw = grid.IsHandleCreated;
+            if (lockDraw) SendMessage(grid.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                HashSet<string> active = new HashSet<string>(keys, StringComparer.Ordinal);
+                List<string> stale = new List<string>();
+                foreach (string k in state.Map.Keys) if (!active.Contains(k)) stale.Add(k);
+                for (int i = 0; i < stale.Count; i++) { DataGridViewRow oldRow = state.Map[stale[i]]; state.Map.Remove(stale[i]); if (oldRow != null && oldRow.DataGridView == grid) grid.Rows.Remove(oldRow); }
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    string k = keys[i]; string[] vals = rowsData[i]; DataGridViewRow row;
+                    if (!state.Map.TryGetValue(k, out row) || row == null || row.DataGridView != grid)
+                    { grid.Rows.Insert(i, vals); row = grid.Rows[i]; row.Tag = k; state.Map[k] = row; }
+                    else { if (row.Index != i) { grid.Rows.Remove(row); grid.Rows.Insert(i, row); } UpdateRowCellsInPlace(row, vals); }
+                }
+                state.KeyOrder.Clear(); state.KeyOrder.AddRange(keys);
+                if (!string.IsNullOrEmpty(selectedKey) && state.Map.ContainsKey(selectedKey)) { DataGridViewRow sel = state.Map[selectedKey]; if (sel != null && sel.DataGridView == grid) { grid.ClearSelection(); sel.Selected = true; } }
+                if (firstVisible >= 0 && firstVisible < grid.Rows.Count) { try { grid.FirstDisplayedScrollingRowIndex = firstVisible; } catch { } }
+            }
+            finally { if (lockDraw) { SendMessage(grid.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero); grid.Invalidate(); } }
+        }
+
+        private static void UpdateRowCellsInPlace(DataGridViewRow row, string[] vals)
+        {
+            if (row == null || vals == null) return;
+            int colCount = Math.Min(vals.Length, row.Cells.Count);
+            for (int c = 0; c < colCount; c++)
+            {
+                string prev = row.Cells[c].Value != null ? row.Cells[c].Value.ToString() : "";
+                if (!string.Equals(prev, vals[c], StringComparison.Ordinal)) row.Cells[c].Value = vals[c];
+            }
+        }
+
+        private static string ShortProtocolName(string protoName)
+        {
+            if (string.IsNullOrEmpty(protoName)) return "--";
+            int sp = protoName.IndexOf(' ');
+            return sp > 0 ? protoName.Substring(0, sp) : protoName;
         }
 
         private static void CopyGridText(DataGridView grid, bool allRows)
@@ -490,24 +516,8 @@ namespace BMS_Protocol_Simulator
             sb.AppendLine();
         }
 
-        private static int CountTrue(params bool?[] flags)
-        {
-            int cnt = 0;
-            for (int i = 0; i < flags.Length; i++) { if (flags[i] == true) cnt++; }
-            return cnt;
-        }
-
         private static string BoolText(bool? v) { return v.HasValue ? (v.Value ? "开" : "关") : "--"; }
-
-        private static void SetTextIfChanged(Control ctrl, string text)
-        {
-            if (ctrl != null && !string.Equals(ctrl.Text, text, StringComparison.Ordinal))
-            {
-                ctrl.Text = text;
-            }
-        }
-
-        private static string StrOrDash(string s) { return string.IsNullOrEmpty(s) ? "--" : s; }
+        private static void SetTextIfChanged(Control ctrl, string text) { if (ctrl != null && !string.Equals(ctrl.Text, text, StringComparison.Ordinal)) ctrl.Text = text; }
 
         protected override void Dispose(bool disposing)
         {

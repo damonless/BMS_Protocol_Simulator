@@ -37,6 +37,10 @@ namespace BMS_Protocol_Simulator
         internal static string Inv(long v) { return v.ToString(CultureInfo.InvariantCulture); }
         internal static string InvF1(double v) { return v.ToString("F1", CultureInfo.InvariantCulture); }
         internal static string InvF2(double v) { return v.ToString("F2", CultureInfo.InvariantCulture); }
+        internal static string FmtU16(ushort v) { return v == 0xFFFF ? "0xFFFF" : Inv(v); }
+        internal static string FmtU8(byte v) { return v == 0xFF ? "0xFF" : Inv(v); }
+        internal static string FmtK(ushort k) { return k == 0xFFFF ? "0xFFFF" : InvF1(Math.Round((k - 2731) / 10.0, 1)); }
+        internal static string FmtMod(string m) { return string.Equals(m, "FFFF", StringComparison.OrdinalIgnoreCase) ? "0xFFFF" : m; }
         internal static bool IsHexAscii(string s) { if (string.IsNullOrEmpty(s)) return false; for (int i = 0; i < s.Length; i++) { char c = s[i]; if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return false; } return true; }
         internal static byte HexU8(string hex, int off) { return byte.Parse(hex.Substring(off, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
         internal static ushort HexU16(string hex, int off) { return ushort.Parse(hex.Substring(off, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture); }
@@ -193,11 +197,11 @@ namespace BMS_Protocol_Simulator
             if (soc <= 100) s.SOC = soc;
             if (avgCyc != 0xFFFF) s.CycleCount = avgCyc;
             if (avgSoh <= 100) s.SOH = avgSoh;
-            s.ExtraFields["Pylon61_Volt_mV"] = uV != 0xFFFF ? MasterPylonJbdCodecs.Inv(uV) : "0xFFFF"; s.ExtraFields["Pylon61_Curr_A"] = MasterPylonJbdCodecs.InvF2(s.Current.Value);
-            s.ExtraFields["Pylon61_SOC_Pct"] = MasterPylonJbdCodecs.Inv(soc); s.ExtraFields["Pylon61_AvgCycles"] = MasterPylonJbdCodecs.Inv(avgCyc); s.ExtraFields["Pylon61_MaxCycles"] = MasterPylonJbdCodecs.Inv(maxCyc);
-            s.ExtraFields["Pylon61_AvgSOH_Pct"] = MasterPylonJbdCodecs.Inv(avgSoh); s.ExtraFields["Pylon61_MinSOH_Pct"] = MasterPylonJbdCodecs.Inv(minSoh);
-            s.ExtraFields["Pylon61_MaxCellV_mV"] = MasterPylonJbdCodecs.Inv(maxCv); s.ExtraFields["Pylon61_MaxCellV_Mod"] = info.Substring(26, 4);
-            s.ExtraFields["Pylon61_MinCellV_mV"] = MasterPylonJbdCodecs.Inv(minCv); s.ExtraFields["Pylon61_MinCellV_Mod"] = info.Substring(34, 4);
+            s.ExtraFields["Pylon61_Volt_mV"] = MasterPylonJbdCodecs.FmtU16(uV); s.ExtraFields["Pylon61_Curr_A"] = MasterPylonJbdCodecs.InvF2(s.Current.Value);
+            s.ExtraFields["Pylon61_SOC_Pct"] = MasterPylonJbdCodecs.FmtU8(soc); s.ExtraFields["Pylon61_AvgCycles"] = MasterPylonJbdCodecs.FmtU16(avgCyc); s.ExtraFields["Pylon61_MaxCycles"] = MasterPylonJbdCodecs.FmtU16(maxCyc);
+            s.ExtraFields["Pylon61_AvgSOH_Pct"] = MasterPylonJbdCodecs.FmtU8(avgSoh); s.ExtraFields["Pylon61_MinSOH_Pct"] = MasterPylonJbdCodecs.FmtU8(minSoh);
+            s.ExtraFields["Pylon61_MaxCellV_mV"] = MasterPylonJbdCodecs.FmtU16(maxCv); s.ExtraFields["Pylon61_MaxCellV_Mod"] = MasterPylonJbdCodecs.FmtMod(info.Substring(26, 4));
+            s.ExtraFields["Pylon61_MinCellV_mV"] = MasterPylonJbdCodecs.FmtU16(minCv); s.ExtraFields["Pylon61_MinCellV_Mod"] = MasterPylonJbdCodecs.FmtMod(info.Substring(34, 4));
             if (maxCv != 0xFFFF && minCv != 0xFFFF) { s.ExtraFields["MaxCellV_mV"] = MasterPylonJbdCodecs.Inv(maxCv); s.ExtraFields["MinCellV_mV"] = MasterPylonJbdCodecs.Inv(minCv); if (maxCv >= minCv) s.ExtraFields["CellDiff_mV"] = MasterPylonJbdCodecs.Inv(maxCv - minCv); }
             Store61TempTriple(info, s, 38, "Cell", true); Store61TempTriple(info, s, 58, "Mos", false); Store61TempTriple(info, s, 78, "Bms", false);
             msg = string.Format("[PYLON-61H] V={0:F2}V, I={1:F2}A, SOC={2:F0}%, SOH={3:F0}%, T={4:F1}°C", s.Voltage ?? 0.0, s.Current ?? 0.0, s.SOC ?? 0.0, s.SOH ?? 0.0, s.Temperature ?? 0.0); return true;
@@ -206,11 +210,10 @@ namespace BMS_Protocol_Simulator
         private static void Store61TempTriple(string info, MasterTelemetrySnapshot s, int off, string grp, bool setMainTemp)
         {
             ushort tAvgK = MasterPylonJbdCodecs.HexU16(info, off), tMaxK = MasterPylonJbdCodecs.HexU16(info, off + 4), tMinK = MasterPylonJbdCodecs.HexU16(info, off + 12);
-            double tAvg = Math.Round((tAvgK - 2731) / 10.0, 1);
-            if (setMainTemp && tAvgK != 0xFFFF) s.Temperature = tAvg;
-            s.ExtraFields["Pylon61_Avg" + grp + "Temp_C"] = MasterPylonJbdCodecs.InvF1(tAvg);
-            s.ExtraFields["Pylon61_Max" + grp + "Temp_C"] = MasterPylonJbdCodecs.InvF1(Math.Round((tMaxK - 2731) / 10.0, 1)); s.ExtraFields["Pylon61_Max" + grp + "Temp_Mod"] = info.Substring(off + 8, 4);
-            s.ExtraFields["Pylon61_Min" + grp + "Temp_C"] = MasterPylonJbdCodecs.InvF1(Math.Round((tMinK - 2731) / 10.0, 1)); s.ExtraFields["Pylon61_Min" + grp + "Temp_Mod"] = info.Substring(off + 16, 4);
+            if (setMainTemp && tAvgK != 0xFFFF) s.Temperature = Math.Round((tAvgK - 2731) / 10.0, 1);
+            s.ExtraFields["Pylon61_Avg" + grp + "Temp_C"] = MasterPylonJbdCodecs.FmtK(tAvgK);
+            s.ExtraFields["Pylon61_Max" + grp + "Temp_C"] = MasterPylonJbdCodecs.FmtK(tMaxK); s.ExtraFields["Pylon61_Max" + grp + "Temp_Mod"] = MasterPylonJbdCodecs.FmtMod(info.Substring(off + 8, 4));
+            s.ExtraFields["Pylon61_Min" + grp + "Temp_C"] = MasterPylonJbdCodecs.FmtK(tMinK); s.ExtraFields["Pylon61_Min" + grp + "Temp_Mod"] = MasterPylonJbdCodecs.FmtMod(info.Substring(off + 16, 4));
         }
 
         private static bool Decode62(string info, MasterTelemetrySnapshot s, out string msg)
@@ -233,8 +236,8 @@ namespace BMS_Protocol_Simulator
             if (info.Length < 18) { msg = "Pylon 63H INFO length < 18"; return false; }
             ushort cv = MasterPylonJbdCodecs.HexU16(info, 0), cut = MasterPylonJbdCodecs.HexU16(info, 4), maxChg = MasterPylonJbdCodecs.HexU16(info, 8), maxDis = MasterPylonJbdCodecs.HexU16(info, 12);
             byte st = MasterPylonJbdCodecs.HexU8(info, 16);
-            if (cv > 0) s.CVVoltage = cv / 1000.0; if (cut > 0) s.CutoffVoltage = cut / 1000.0;
-            s.MaxChargeCurrent = maxChg / 10.0; s.MaxDischargeCurrent = Math.Abs((int)(short)maxDis) / 10.0;
+            if (cv > 0 && cv != 0xFFFF) s.CVVoltage = cv / 1000.0; if (cut > 0 && cut != 0xFFFF) s.CutoffVoltage = cut / 1000.0;
+            if (maxChg != 0xFFFF) s.MaxChargeCurrent = maxChg / 10.0; s.MaxDischargeCurrent = Math.Abs((int)(short)maxDis) / 10.0;
             s.RawBitmaps["Pylon63_Status"] = "0x" + st.ToString("X2");
             s.StatusChargeEnable = (st & 0x80) != 0; s.StatusDischargeEnable = (st & 0x40) != 0; s.StatusForceCharge = (st & 0x20) != 0; s.StatusFullCharge = (st & 0x10) != 0;
             msg = string.Format("[PYLON-63H] CV={0:F2}V, 截止={1:F2}V, 充限={2:F1}A, 放限={3:F1}A, St=0x{4:X2}", s.CVVoltage ?? 0.0, s.CutoffVoltage ?? 0.0, s.MaxChargeCurrent ?? 0.0, s.MaxDischargeCurrent ?? 0.0, st); return true;
@@ -250,11 +253,12 @@ namespace BMS_Protocol_Simulator
 
             s.RawBitmaps["Pylon42_InfoFlag"] = "0x" + info.Substring(0, 2); s.ExtraFields["Pylon42_CmdVal"] = "0x" + info.Substring(2, 2);
             if (m > 0) { s.CellCount = m; ushort[] cells = new ushort[m]; for (int i = 0; i < m; i++) cells[i] = MasterPylonJbdCodecs.HexU16(info, 6 + i * 4); s.CellVoltagesMv = cells; }
-            if (n > 0) { double[] temps = new double[n]; double tSum = 0.0; for (int i = 0; i < n; i++) { double tc = Math.Round((MasterPylonJbdCodecs.HexU16(info, tempOff + 2 + i * 4) - 2731) / 10.0, 1); temps[i] = tc; tSum += tc; } s.TemperaturesC = temps; s.Temperature = Math.Round(tSum / n, 1); }
-            s.Current = (short)MasterPylonJbdCodecs.HexU16(info, currOff) / 10.0; s.Voltage = MasterPylonJbdCodecs.HexU16(info, currOff + 4) / 1000.0;
+            if (n > 0) { double[] temps = new double[n]; double tSum = 0.0; int vCnt = 0; for (int i = 0; i < n; i++) { ushort tk = MasterPylonJbdCodecs.HexU16(info, tempOff + 2 + i * 4); if (tk == 0xFFFF) temps[i] = double.NaN; else { double tc = Math.Round((tk - 2731) / 10.0, 1); temps[i] = tc; tSum += tc; vCnt++; } } s.TemperaturesC = temps; if (vCnt > 0) s.Temperature = Math.Round(tSum / vCnt, 1); }
+            s.Current = (short)MasterPylonJbdCodecs.HexU16(info, currOff) / 10.0;
+            ushort uVolt42 = MasterPylonJbdCodecs.HexU16(info, currOff + 4); if (uVolt42 != 0xFFFF) s.Voltage = uVolt42 / 1000.0;
             ushort rem1 = MasterPylonJbdCodecs.HexU16(info, currOff + 8); byte userDef = MasterPylonJbdCodecs.HexU8(info, currOff + 12); ushort tot1 = MasterPylonJbdCodecs.HexU16(info, currOff + 14);
-            s.CycleCount = MasterPylonJbdCodecs.HexU16(info, currOff + 18);
-            if (userDef == 0x04 && info.Length >= currOff + 34) { s.RemainingCapacity = MasterPylonJbdCodecs.HexU24(info, currOff + 22) / 1000.0; s.FullCapacity = MasterPylonJbdCodecs.HexU24(info, currOff + 28) / 1000.0; }
+            ushort cyc42 = MasterPylonJbdCodecs.HexU16(info, currOff + 18); if (cyc42 != 0xFFFF) s.CycleCount = cyc42;
+            if (userDef == 0x04 && info.Length >= currOff + 34) { uint r2 = MasterPylonJbdCodecs.HexU24(info, currOff + 22), t2 = MasterPylonJbdCodecs.HexU24(info, currOff + 28); if (r2 != 0xFFFFFFu) s.RemainingCapacity = r2 / 1000.0; if (t2 != 0xFFFFFFu) s.FullCapacity = t2 / 1000.0; }
             else { if (rem1 != 0xFFFF) s.RemainingCapacity = rem1 / 1000.0; if (tot1 != 0xFFFF) s.FullCapacity = tot1 / 1000.0; }
             msg = string.Format("[PYLON-42H] V={0:F2}V, I={1:F1}A, {2}串, 容量={3:F1}/{4:F1}Ah", s.Voltage ?? 0.0, s.Current ?? 0.0, m, s.RemainingCapacity ?? 0.0, s.FullCapacity ?? 0.0); return true;
         }
@@ -298,7 +302,7 @@ namespace BMS_Protocol_Simulator
             for (int i = 0; i < 12; i++)
             {
                 ushort v = MasterPylonJbdCodecs.HexU16(info, 2 + i * 4); s.RawRegisters[string.Format("Pylon47_{0:D2}", i + 1)] = v;
-                s.ExtraFields["Pylon47_" + P47Names[i]] = (i == 3 || i == 4 || i == 9 || i == 10) ? MasterPylonJbdCodecs.InvF1((v - 2731) / 10.0) : ((i == 5 || i == 11) ? MasterPylonJbdCodecs.InvF1((short)v / 10.0) : MasterPylonJbdCodecs.Inv(v));
+                s.ExtraFields["Pylon47_" + P47Names[i]] = (i == 3 || i == 4 || i == 9 || i == 10) ? MasterPylonJbdCodecs.FmtK(v) : ((i == 5 || i == 11) ? MasterPylonJbdCodecs.InvF1((short)v / 10.0) : MasterPylonJbdCodecs.FmtU16(v));
             }
             msg = string.Format("[PYLON-47H] CellOV={0}mV, CellUV={1}mV", s.ExtraFields["Pylon47_CellOV_mV"], s.ExtraFields["Pylon47_CellUVProt_mV"]); return true;
         }
@@ -318,8 +322,8 @@ namespace BMS_Protocol_Simulator
             s.ExtraFields["Pylon92_CmdVal"] = "0x" + info.Substring(0, 2);
             ushort cv = MasterPylonJbdCodecs.HexU16(info, 2), cut = MasterPylonJbdCodecs.HexU16(info, 6), maxChg = MasterPylonJbdCodecs.HexU16(info, 10), maxDis = MasterPylonJbdCodecs.HexU16(info, 14);
             byte st = MasterPylonJbdCodecs.HexU8(info, 18);
-            if (cv > 0) s.CVVoltage = cv / 1000.0; if (cut > 0) s.CutoffVoltage = cut / 1000.0;
-            s.MaxChargeCurrent = maxChg / 10.0; s.MaxDischargeCurrent = Math.Abs((int)(short)maxDis) / 10.0;
+            if (cv > 0 && cv != 0xFFFF) s.CVVoltage = cv / 1000.0; if (cut > 0 && cut != 0xFFFF) s.CutoffVoltage = cut / 1000.0;
+            if (maxChg != 0xFFFF) s.MaxChargeCurrent = maxChg / 10.0; s.MaxDischargeCurrent = Math.Abs((int)(short)maxDis) / 10.0;
             s.RawBitmaps["Pylon92_Status"] = "0x" + st.ToString("X2");
             s.StatusChargeEnable = (st & 0x80) != 0; s.StatusDischargeEnable = (st & 0x40) != 0; s.StatusForceCharge = (st & 0x30) != 0; s.StatusFullCharge = (st & 0x08) != 0;
             msg = string.Format("[PYLON-92H] CV={0:F2}V, 截止={1:F2}V, 充限={2:F1}A, 放限={3:F1}A, St=0x{4:X2}", s.CVVoltage ?? 0.0, s.CutoffVoltage ?? 0.0, s.MaxChargeCurrent ?? 0.0, s.MaxDischargeCurrent ?? 0.0, st); return true;
@@ -427,7 +431,7 @@ namespace BMS_Protocol_Simulator
             s.RawBitmaps["Jbd03_Prot"] = "0x" + prot.ToString("X4");
             s.ProtOverVolt = (prot & 0x0005) != 0; s.ProtUnderVolt = (prot & 0x000A) != 0; s.ProtHighTemp = (prot & 0x0050) != 0; s.ProtUnderTemp = (prot & 0x00A0) != 0;
             s.ProtOverCurrent = (prot & 0x0300) != 0; s.ProtShortCircuit = (prot & 0x0400) != 0; s.ProtSystemFault = (prot & 0x0800) != 0; s.ProtSoftStart = (prot & 0x1000) != 0;
-            s.FirmwareVersion = string.Format("V{0}.{1}", (sw >> 4) & 0x0F, sw & 0x0F); s.SOC = soc;
+            s.FirmwareVersion = string.Format("V{0}.{1}", (sw >> 4) & 0x0F, sw & 0x0F); if (soc <= 100) s.SOC = soc;
             s.RawBitmaps["Jbd03_Fet"] = "0x" + fet.ToString("X2"); s.StatusChargeEnable = (fet & 0x01) != 0; s.StatusDischargeEnable = (fet & 0x02) != 0;
             s.ExtraFields["HeatingOn"] = ((fet & 0x08) != 0) ? "true" : "false";
             double iScale = (fet & 0x80) != 0 ? 10.0 : 100.0;
@@ -437,13 +441,13 @@ namespace BMS_Protocol_Simulator
             int ntcAvail = Math.Min((int)ntc, Math.Max(0, (dataLen - 23) / 2));
             if (ntcAvail > 0)
             {
-                double[] temps = new double[ntcAvail]; double tSum = 0.0;
-                for (int i = 0; i < ntcAvail; i++) { double tc = Math.Round(((ushort)((rx[27 + i * 2] << 8) | rx[28 + i * 2]) - 2731) / 10.0, 1); temps[i] = tc; tSum += tc; s.ExtraFields["Ntc" + (i + 1) + "_C"] = MasterPylonJbdCodecs.InvF1(tc); }
-                s.TemperaturesC = temps; s.Temperature = Math.Round(tSum / ntcAvail, 1);
+                double[] temps = new double[ntcAvail]; double tSum = 0.0; int vCnt = 0;
+                for (int i = 0; i < ntcAvail; i++) { ushort tk = (ushort)((rx[27 + i * 2] << 8) | rx[28 + i * 2]); if (tk == 0x0000 || tk == 0xFFFF) { temps[i] = double.NaN; s.ExtraFields["Ntc" + (i + 1) + "_C"] = tk == 0xFFFF ? "0xFFFF" : "0x0000"; } else { double tc = Math.Round((tk - 2731) / 10.0, 1); temps[i] = tc; tSum += tc; vCnt++; s.ExtraFields["Ntc" + (i + 1) + "_C"] = MasterPylonJbdCodecs.InvF1(tc); } }
+                s.TemperaturesC = temps; if (vCnt > 0) s.Temperature = Math.Round(tSum / vCnt, 1);
             }
 
             int tailOff = 23 + ntc * 2, tailLen = (ntc * 2 <= dataLen - 23) ? (dataLen - tailOff) : 0;
-            if (tailLen >= 1) s.ExtraFields["Jbd03_HumidityPct"] = MasterPylonJbdCodecs.Inv(rx[4 + tailOff]);
+            if (tailLen >= 1) { byte hum = rx[4 + tailOff]; if (hum <= 100) s.ExtraFields["Jbd03_HumidityPct"] = MasterPylonJbdCodecs.Inv(hum); else if (hum == 0xFF) s.ExtraFields["Jbd03_HumidityPct"] = "0xFF"; }
             if (tailLen >= 3)
             {
                 ushort al = (ushort)((rx[4 + tailOff + 1] << 8) | rx[4 + tailOff + 2]); s.RawBitmaps["Jbd03_Alarm"] = "0x" + al.ToString("X4");
@@ -457,7 +461,7 @@ namespace BMS_Protocol_Simulator
             }
             if (tailLen >= 5) s.FullCapacity = ((ushort)((rx[4 + tailOff + 3] << 8) | rx[4 + tailOff + 4])) / iScale;
             if (tailLen >= 7) s.RemainingCapacity = ((ushort)((rx[4 + tailOff + 5] << 8) | rx[4 + tailOff + 6])) / iScale;
-            if (tailLen >= 9) s.ExtraFields["Jbd03_BalanceCurr_mA"] = MasterPylonJbdCodecs.Inv((ushort)((rx[4 + tailOff + 7] << 8) | rx[4 + tailOff + 8]));
+            if (tailLen >= 9) { ushort bc = (ushort)((rx[4 + tailOff + 7] << 8) | rx[4 + tailOff + 8]); s.ExtraFields["Jbd03_BalanceCurr_mA"] = MasterPylonJbdCodecs.FmtU16(bc); }
 
             msg = string.Format("[JBD V12] 0x03: V={0:F2}V, I={1:F2}A, SOC={2:F0}%, T={3:F1}°C, Cap={4:F2}/{5:F2}Ah", s.Voltage ?? 0.0, s.Current ?? 0.0, s.SOC ?? 0.0, s.Temperature ?? 0.0, s.RemainingCapacity ?? 0.0, s.FullCapacity ?? 0.0); return true;
         }
@@ -465,11 +469,11 @@ namespace BMS_Protocol_Simulator
         private static bool Decode04(byte[] rx, byte dataLen, MasterTelemetrySnapshot s, out string msg)
         {
             if (dataLen < 2 || (dataLen % 2) != 0) { msg = "JBD 0x04 invalid length"; return false; }
-            int cnt = dataLen / 2; ushort[] cells = new ushort[cnt]; ushort maxV = 0, minV = ushort.MaxValue;
-            for (int i = 0; i < cnt; i++) { ushort v = (ushort)((rx[4 + i * 2] << 8) | rx[5 + i * 2]); cells[i] = v; if (v > maxV) maxV = v; if (v < minV) minV = v; }
+            int cnt = dataLen / 2, validCnt = 0; ushort[] cells = new ushort[cnt]; ushort maxV = 0, minV = ushort.MaxValue;
+            for (int i = 0; i < cnt; i++) { ushort v = (ushort)((rx[4 + i * 2] << 8) | rx[5 + i * 2]); cells[i] = v; if (v != 0 && v != 0xFFFF) { validCnt++; if (v > maxV) maxV = v; if (v < minV) minV = v; } }
             s.CellCount = cnt; s.CellVoltagesMv = cells;
-            s.ExtraFields["MaxCellV_mV"] = MasterPylonJbdCodecs.Inv(maxV); s.ExtraFields["MinCellV_mV"] = MasterPylonJbdCodecs.Inv(minV); s.ExtraFields["CellDiff_mV"] = MasterPylonJbdCodecs.Inv(maxV - minV);
-            msg = string.Format("[JBD V12] 0x04 单体: {0}串 ({1}~{2}mV)", cnt, minV, maxV); return true;
+            if (validCnt > 0) { s.ExtraFields["MaxCellV_mV"] = MasterPylonJbdCodecs.Inv(maxV); s.ExtraFields["MinCellV_mV"] = MasterPylonJbdCodecs.Inv(minV); s.ExtraFields["CellDiff_mV"] = MasterPylonJbdCodecs.Inv(maxV - minV); }
+            msg = validCnt > 0 ? string.Format("[JBD V12] 0x04 单体: {0}串 ({1}~{2}mV)", cnt, minV, maxV) : string.Format("[JBD V12] 0x04 单体: {0}串 (--)", cnt); return true;
         }
 
         private static bool DecodeAA(byte[] rx, byte dataLen, MasterTelemetrySnapshot s, out string msg)
@@ -494,11 +498,11 @@ namespace BMS_Protocol_Simulator
             {
                 ushort idx = (ushort)(pAddr + k), val = (ushort)((rx[7 + k * 2] << 8) | rx[8 + k * 2]);
                 s.RawRegisters[string.Format("JbdFA_0x{0:X4}", idx)] = val;
-                if (idx == 16) s.CVVoltage = val / 100.0; else if (idx == 18) s.CutoffVoltage = val / 100.0;
-                else if (idx == 24) s.MaxChargeCurrent = val / scale; else if (idx == 25) s.MaxDischargeCurrent = Math.Abs((int)(short)val) / scale;
+                if (idx == 16 && val != 0xFFFF) s.CVVoltage = val / 100.0; else if (idx == 18 && val != 0xFFFF) s.CutoffVoltage = val / 100.0;
+                else if (idx == 24 && val != 0xFFFF) s.MaxChargeCurrent = val / scale; else if (idx == 25) s.MaxDischargeCurrent = Math.Abs((int)(short)val) / scale;
                 else if (idx == 29) s.RawBitmaps["JbdFA_FuncConfig"] = "0x" + val.ToString("X4"); else if (idx == 30) s.RawBitmaps["JbdFA_NtcMask"] = "0x" + val.ToString("X4");
-                else if (idx == 31 && val > 0) s.CellCount = val;
-                else if (idx == 117) s.CVVoltage = val / 10.0; else if (idx == 118) s.MaxDischargeCurrent = val; else if (idx == 119) s.MaxChargeCurrent = val;
+                else if (idx == 31 && val >= 1 && val <= 64) s.CellCount = val;
+                else if (idx == 117 && val != 0xFFFF) s.CVVoltage = val / 10.0; else if (idx == 118 && val != 0xFFFF) s.MaxDischargeCurrent = val; else if (idx == 119 && val != 0xFFFF) s.MaxChargeCurrent = val;
             }
             msg = string.Format("[JBD V12] 0xFA 参数 0x{0:X4}+{1}", pAddr, nRegs); return true;
         }

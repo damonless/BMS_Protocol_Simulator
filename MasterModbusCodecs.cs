@@ -219,7 +219,7 @@ namespace BMS_Protocol_Simulator
             if (startAddr == 0x0060 && regs.Length >= 5)
             {
                 s.ExtraFields["EnvTemp_C"] = Inv((short)regs[0]); s.ExtraFields["MosTemp1_C"] = Inv((short)regs[1]); s.ExtraFields["MosTemp2_C"] = Inv((short)regs[2]); s.ExtraFields["MosTemp3_C"] = Inv((short)regs[3]); s.ExtraFields["NtcCount"] = Inv(regs[4]);
-                int ntcCnt = Math.Min((int)regs[4], Math.Min(10, Math.Max(0, regs.Length - 5)));
+                int ntcCnt = (regs[4] <= 10) ? Math.Min((int)regs[4], Math.Max(0, regs.Length - 5)) : 0;
                 if (ntcCnt > 0) { double[] temps = new double[ntcCnt]; for (int i = 0; i < ntcCnt; i++) { short t = (short)regs[5 + i]; temps[i] = t; s.ExtraFields["Ntc" + (i + 1) + "_C"] = Inv(t); } s.TemperaturesC = temps; }
                 return FinalizeSuccess(request, snapshot, string.Format("[CVTE] 多路温度采集: {0}路NTC", ntcCnt));
             }
@@ -299,10 +299,9 @@ namespace BMS_Protocol_Simulator
             if (startAddr == 0x0071)
             {
                 int limit = (s.CellCount.HasValue && s.CellCount.Value > 0) ? Math.Min(s.CellCount.Value, regs.Length) : regs.Length;
-                List<ushort> cells = new List<ushort>();
-                for (int i = 0; i < limit; i++) { if (regs[i] > 0) cells.Add(regs[i]); }
-                if (cells.Count > 0) s.CellVoltagesMv = cells.ToArray();
-                return FinalizeSuccess(request, snapshot, string.Format("[GROWATT] 单体电芯采集: {0}串", cells.Count));
+                while (limit > 0 && regs[limit - 1] == 0) limit--;
+                if (limit > 0) { ushort[] cells = new ushort[limit]; Array.Copy(regs, 0, cells, 0, limit); s.CellVoltagesMv = cells; }
+                return FinalizeSuccess(request, snapshot, string.Format("[GROWATT] 单体电芯采集: {0}串", limit));
             }
             if (startAddr == 0x0001 && regs.Length >= 1)
             {
@@ -376,9 +375,14 @@ namespace BMS_Protocol_Simulator
             }
             if (startAddr == 0x0025 && regs.Length >= 1)
             {
-                int m = Math.Min((int)regs[0], Math.Min(10, Math.Max(0, regs.Length - 1)));
-                if (m > 0) { double[] temps = new double[m]; double sum = 0.0; for (int i = 0; i < m; i++) { temps[i] = Math.Round((regs[1 + i] / 10.0) - 273.15, 2); sum += temps[i]; } s.TemperaturesC = temps; s.Temperature = Math.Round(sum / m, 2); }
-                return FinalizeSuccess(request, snapshot, string.Format("[VOLTRONIC] 温度采集: {0}路, T={1:F1}°C", m, s.Temperature ?? 0.0));
+                int m = (regs[0] != 0xFFFF && regs[0] <= 10) ? Math.Min((int)regs[0], Math.Max(0, regs.Length - 1)) : 0;
+                if (m > 0)
+                {
+                    double[] temps = new double[m]; double sum = 0.0; int validCnt = 0;
+                    for (int i = 0; i < m; i++) { ushort rk = regs[1 + i]; if (rk == 0x0000 || rk == 0xFFFF) temps[i] = double.NaN; else { double tc = Math.Round((rk / 10.0) - 273.15, 2); temps[i] = tc; sum += tc; validCnt++; } }
+                    s.TemperaturesC = temps; if (validCnt > 0) s.Temperature = Math.Round(sum / validCnt, 2);
+                }
+                return FinalizeSuccess(request, snapshot, string.Format("[VOLTRONIC] 温度采集: {0}路, T={1}°C", m, s.Temperature.HasValue ? InvF1(s.Temperature.Value) : "--"));
             }
             if (startAddr == 0x0060 && regs.Length >= 10) { DecodeAlarmMatrix(s, regs); return FinalizeSuccess(request, snapshot, "[VOLTRONIC] 告警保护矩阵更新"); }
             if (startAddr >= 0x0070 && startAddr <= 0x0076)

@@ -583,7 +583,7 @@ namespace BMS_Protocol_Simulator
                             break;
                         case "SPECIFICID":
                             int sid;
-                            if (int.TryParse(val, out sid) && sid >= 0 && sid <= 15)
+                            if (int.TryParse(val, out sid) && sid >= 0 && sid <= 247)
                                 cfg.SpecificId = sid;
                             break;
                     }
@@ -610,7 +610,7 @@ namespace BMS_Protocol_Simulator
                     ? cfg.CellCount
                     : (string.Equals(cfg.Profile, "3KU", StringComparison.OrdinalIgnoreCase) ? 8 : 16);
                 int safeBaud = IsValidBaud(cfg.BaudRate) ? cfg.BaudRate : 9600;
-                int safeId = Math.Max(0, Math.Min(15, cfg.SpecificId));
+                int safeId = Math.Max(0, Math.Min(247, cfg.SpecificId));
                 string safeProfile = string.Equals(cfg.Profile, "3KU", StringComparison.OrdinalIgnoreCase) ? "3KU" : "6KU";
                 string safeProtocol = ProtocolNameFromIndex(IndexFromProtocolName(cfg.Protocol));
 

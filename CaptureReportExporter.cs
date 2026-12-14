@@ -122,19 +122,26 @@ namespace BMS_Protocol_Simulator
             {
                 ushort minMv = ushort.MaxValue;
                 ushort maxMv = ushort.MinValue;
+                int validCells = 0;
                 for (int i = 0; i < snap.CellVoltagesMv.Length; i++)
                 {
-                    if (snap.CellVoltagesMv[i] < minMv) minMv = snap.CellVoltagesMv[i];
-                    if (snap.CellVoltagesMv[i] > maxMv) maxMv = snap.CellVoltagesMv[i];
+                    ushort mv = snap.CellVoltagesMv[i];
+                    if (mv == 0 || mv == 0xFFFF) continue;
+                    validCells++;
+                    if (mv < minMv) minMv = mv;
+                    if (mv > maxMv) maxMv = mv;
                 }
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "- 汇总: Max = `{0} mV`, Min = `{1} mV`, ΔV = `{2} mV` ({3} 节)",
-                    maxMv, minMv, maxMv - minMv, snap.CellVoltagesMv.Length));
+                sb.AppendLine(validCells > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "- 汇总: Max = `{0} mV`, Min = `{1} mV`, ΔV = `{2} mV` ({3} 节)",
+                        maxMv, minMv, maxMv - minMv, snap.CellVoltagesMv.Length)
+                    : string.Format(CultureInfo.InvariantCulture, "- 汇总: Max = `--`, Min = `--`, ΔV = `--` ({0} 节)", snap.CellVoltagesMv.Length));
                 sb.AppendLine();
                 sb.AppendLine("| 节号 | 电压 (mV) | 电压 (V) | 极值标注 |");
                 sb.AppendLine("| :--- | ---: | ---: | :--- |");
                 for (int i = 0; i < snap.CellVoltagesMv.Length; i++)
                 {
                     ushort mv = snap.CellVoltagesMv[i];
+                    if (mv == 0 || mv == 0xFFFF) { sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| Cell #{0} | -- | -- | 未支持 |", i + 1)); continue; }
                     string tag = (mv == maxMv && mv == minMv) ? "Max / Min" : (mv == maxMv ? "Max" : (mv == minMv ? "Min" : ""));
                     sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| Cell #{0} | {1} | {2:F3} | {3} |", i + 1, mv, mv / 1000.0, tag));
                 }
@@ -152,7 +159,9 @@ namespace BMS_Protocol_Simulator
                 sb.AppendLine("| :--- | ---: |");
                 for (int i = 0; i < snap.TemperaturesC.Length; i++)
                 {
-                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| Temp #{0} | {1:F1} |", i + 1, snap.TemperaturesC[i]));
+                    double tc = snap.TemperaturesC[i];
+                    string tStr = (double.IsNaN(tc) || double.IsInfinity(tc)) ? "--" : tc.ToString("F1", CultureInfo.InvariantCulture);
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "| Temp #{0} | {1} |", i + 1, tStr));
                 }
             }
             else

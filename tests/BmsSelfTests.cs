@@ -80,6 +80,9 @@ namespace BMS_Protocol_Simulator
             RunTest("Suite5_CaptureFilter_NonDestructive_AndDissectorRecord", Suite5_CaptureFilter_NonDestructive_AndDissectorRecord);
             RunTest("Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose", Suite5_MasterDashboardControl_ZeroFakeDefaults_InPlaceUpdate_AndDispose);
             RunTest("Suite5_UxPolish_DashboardDissectorAndExporter", Suite5_UxPolish_DashboardDissectorAndExporter);
+            RunTest("Suite4_PylontechAndJbd_SentinelLeakProtection", Suite4_PylontechAndJbd_SentinelLeakProtection);
+            RunTest("Suite4_VoltronicCvteGrowatt_SentinelAndBounds", Suite4_VoltronicCvteGrowatt_SentinelAndBounds);
+            RunTest("Suite5_DashboardFieldCatalog_And_RefactoredMasterDashboard", Suite5_DashboardFieldCatalog_And_RefactoredMasterDashboard);
 
             Console.WriteLine("--------------------------------------------------");
             Console.WriteLine("Summary: {0} passed, {1} failed", _passed, _failed);
@@ -985,6 +988,26 @@ namespace BMS_Protocol_Simulator
                 AssertTrue(loaded.AutoAdapt, "INI AutoAdapt");
                 AssertFalse(loaded.ReplyAllIds, "INI ReplyAllIds");
                 AssertEqual(7, loaded.SpecificId, "INI SpecificId");
+
+                // 0..247 扩展边界与往返测试 (如 Pylontech 0x12 = 18)
+                cfg.SpecificId = 18;
+                SimulatorDefaultsConfig.Save(tmp, cfg);
+                AssertEqual(18, SimulatorDefaultsConfig.Load(tmp).SpecificId, "INI SpecificId 18 (0x12) round-trip");
+
+                cfg.SpecificId = 247;
+                SimulatorDefaultsConfig.Save(tmp, cfg);
+                AssertEqual(247, SimulatorDefaultsConfig.Load(tmp).SpecificId, "INI SpecificId 247 round-trip");
+
+                cfg.SpecificId = 300;
+                SimulatorDefaultsConfig.Save(tmp, cfg);
+                AssertEqual(247, SimulatorDefaultsConfig.Load(tmp).SpecificId, "INI Save clamps 300 -> 247");
+
+                cfg.SpecificId = -5;
+                SimulatorDefaultsConfig.Save(tmp, cfg);
+                AssertEqual(0, SimulatorDefaultsConfig.Load(tmp).SpecificId, "INI Save clamps -5 -> 0");
+
+                File.WriteAllText(tmp, "[Defaults]\r\nSpecificId=248\r\n", new UTF8Encoding(false));
+                AssertEqual(1, SimulatorDefaultsConfig.Load(tmp).SpecificId, "INI Load ignores 248 and keeps default 1");
             }
             finally
             {
@@ -1675,18 +1698,57 @@ namespace BMS_Protocol_Simulator
             AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("20FF46610000"), model, true, 1, "ADR=0xFF rejected even with replyAllIds=true");
 
             InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, true, 1);
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200346610000"), model, true, 1);
             InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201246610000"), model, true, 1);
             InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("207246610000"), model, true, 1);
 
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 1);
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 1);
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 1);
+            // 1) replyAllIds=false, specificId=2: 仅放行 0x02，严格拒绝其他地址及错 VER 帧
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 2);
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 2, "specificId=2 rejects 0x03");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 2, "specificId=2 rejects 0x12");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 2, "specificId=2 rejects 0x13");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 2, "specificId=2 rejects 0x72");
+
+            byte[] txIgn03;
+            string infoIgn03;
+            bool okIgn03 = pylon.TryProcessQuery(BuildPylonFrame("200346610000"), BuildPylonFrame("200346610000").Length, model, false, 2, out txIgn03, out infoIgn03);
+            AssertFalse(okIgn03, "specificId=2 TryProcessQuery 0x03 returns false");
+            AssertTrue(txIgn03 == null, "specificId=2 TryProcessQuery 0x03 txResponse == null");
+            AssertTrue(infoIgn03 != null && infoIgn03.Contains("已按单包规则忽略"), "specificId=2 0x03 decodedInfo contains 已按单包规则忽略");
+
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("20034642E00203"), model, false, 2, "specificId=2 rejects 42H to 0x03");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("20034692E00203"), model, false, 2, "specificId=2 rejects 92H to 0x03");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("100346610000"), model, false, 2, "specificId=2 silently rejects bad VER frame to 0x03 without RTN=01");
+
+            // 2) replyAllIds=false, specificId=1: 拒绝 0x02/0x12/0x72/0x03/0x13
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 1, "specificId=1 rejects 0x02");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 1, "specificId=1 rejects 0x12");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 1, "specificId=1 rejects 0x72");
             AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 1, "specificId=1 rejects 0x03");
             AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 1, "specificId=1 rejects 0x13");
 
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 2);
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 2);
-            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 2);
+            // 3) replyAllIds=false, specificId=3: 放行 0x03，拒绝 0x02/0x04/0x13
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("200346610000"), model, false, 3);
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 3, "specificId=3 rejects 0x02");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200446610000"), model, false, 3, "specificId=3 rejects 0x04");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 3, "specificId=3 rejects 0x13");
+
+            // 4) replyAllIds=false, specificId=18 (0x12): 放行 0x12，拒绝 0x02/0x13/0x22/0x72
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 18);
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 18, "specificId=18 rejects 0x02");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201346610000"), model, false, 18, "specificId=18 rejects 0x13");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("202246610000"), model, false, 18, "specificId=18 rejects 0x22");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 18, "specificId=18 rejects 0x72");
+
+            // 5) replyAllIds=false, specificId=114 (0x72): 放行 0x72，拒绝 0x02/0x12
+            InvokeSlaveQueryWithFlags(pylon, BuildPylonFrame("207246610000"), model, false, 114);
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 114, "specificId=114 rejects 0x02");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("201246610000"), model, false, 114, "specificId=114 rejects 0x12");
+
+            // 6) replyAllIds=false, specificId=0/255: 拒绝保留地址 0x00/0xFF 及 0x02
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200046610000"), model, false, 0, "specificId=0 rejects 0x00");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("200246610000"), model, false, 0, "specificId=0 rejects 0x02");
+            AssertSlaveRejectedWithFlags(pylon, BuildPylonFrame("20FF46610000"), model, false, 255, "specificId=255 rejects 0xFF");
 
             byte[] r60 = InvokeSlaveQuery(pylon, BuildPylonFrame("200246600000"), model, 2);
             GetPylonField(r60, out rtn, out lenField, out info);
@@ -5525,6 +5587,228 @@ namespace BMS_Protocol_Simulator
             string rep11 = ProtocolDissector.DissectFrame(frame11, new DissectContext { IsTx = false });
             AssertContains(rep11, "固件版本 (FW)", "0x11 dissector contains 固件版本 (FW)");
             AssertContains(rep11, "V2.03", "0x11 dissector decodes FW version");
+        }
+
+        private static void Suite4_PylontechAndJbd_SentinelLeakProtection()
+        {
+            PylontechMasterCodec pylon = new PylontechMasterCodec();
+            // 61H: uV=FFFF, sI=FFFF(-0.01A), SOC=FF, AvgCyc=FFFF, MaxCyc=FFFF, AvgSOH=FF, MinSOH=FF, MaxCv=FFFF/Mod=FFFF, MinCv=FFFF/Mod=FFFF, 3x temps=FFFF/Mod=FFFF
+            string info61Sent = "FFFFFFFF0064FF" + "FFFFFFFF" + "FFFF" + "FFFFFFFF" + "FFFFFFFF" +
+                                "FFFFFFFFFFFF" + "FFFFFFFFFFFF" + "FFFFFFFFFFFF" + "FFFFFFFF" + "FFFF" + "FFFFFFFF" + "FFFF";
+            // Actually 61H INFO is 98 hex chars (49 bytes):
+            // 0..3:uV(4), 4..7:sI(4), 8..9:SOC(2), 10..13:avgCyc(4), 14..17:maxCyc(4), 18..19:avgSoh(2), 20..21:minSoh(2),
+            // 22..25:maxCv(4), 26..29:maxCvMod(4), 30..33:minCv(4), 34..37:minCvMod(4),
+            // 38..57:cell(20), 58..77:mos(20), 78..97:bms(20)
+            info61Sent = "FFFFFFFF" + "FF" + "FFFFFFFF" + "FFFF" + "FFFFFFFFFFFFFFFF" +
+                         "FFFFFFFFFFFFFFFFFFFF" + "FFFFFFFFFFFFFFFFFFFF" + "FFFFFFFFFFFFFFFFFFFF";
+            AssertEqual(98, info61Sent.Length, "61H sentinel INFO len == 98");
+            int lchk61 = (~(((98 >> 8) & 0x0F) + ((98 >> 4) & 0x0F) + (98 & 0x0F)) + 1) & 0x0F;
+            byte[] resp61 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk61, 98, info61Sent));
+            MasterTelemetrySnapshot snap61 = new MasterTelemetrySnapshot();
+            AssertTrue(pylon.DecodeResponse(pylon.BuildCommandRequest(2, 0x61), resp61, resp61.Length, snap61).Success, "61H sentinel decoded");
+            AssertFalse(snap61.Voltage.HasValue, "61H 0xFFFF Voltage not leaked");
+            AssertDoubleEqual(-0.01, snap61.Current.Value, 0.0001, "61H 0xFFFF signed current == -0.01A (not filtered)");
+            AssertFalse(snap61.SOC.HasValue, "61H 0xFF SOC not leaked");
+            AssertFalse(snap61.SOH.HasValue, "61H 0xFF SOH not leaked");
+            AssertFalse(snap61.CycleCount.HasValue, "61H 0xFFFF CycleCount not leaked");
+            AssertFalse(snap61.Temperature.HasValue, "61H 0xFFFF Temperature not leaked (no 6280.4)");
+            AssertEqual("0xFFFF", snap61.ExtraFields["Pylon61_AvgCellTemp_C"], "61H AvgCellTemp 0xFFFF");
+            AssertEqual("0xFFFF", snap61.ExtraFields["Pylon61_MaxCellV_Mod"], "61H MaxCellV_Mod 0xFFFF");
+            AssertEqual("0xFF", snap61.ExtraFields["Pylon61_SOC_Pct"], "61H SOC 0xFF");
+
+            // Dissector must show 未支持(0xFFFF) on 61H sentinel
+            string rep61 = ProtocolDissector.DissectCaptureRecord(new CaptureRecord { IsTx = false, Kind = CaptureRecordKind.RxValid, ProtocolName = "PYLONTECH (RS485 ASCII)", RequestFunctionCode = 0x61, RawBytes = resp61 });
+            AssertContains(rep61, "未支持(0xFFFF)", "Dissector 61H shows 未支持(0xFFFF)");
+            AssertNotContains(rep61, "6280.4", "Dissector 61H never shows 6280.4");
+
+            // 42H: M=2(3300, FFFF), N=2(FFFF, FFFF), I=FF9C(-10.0A), V=FFFF, Rem1=FFFF, UserDef=02, Tot1=FFFF, Cyc=FFFF
+            string info42 = "0002020CE4FFFF02FFFFFFFF" + "FF9C" + "FFFF" + "FFFF" + "02" + "FFFF" + "FFFF";
+            int lchk42 = (~(((info42.Length >> 8) & 0x0F) + ((info42.Length >> 4) & 0x0F) + (info42.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp42 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk42, info42.Length, info42));
+            MasterTelemetrySnapshot snap42 = new MasterTelemetrySnapshot();
+            AssertTrue(pylon.DecodeResponse(pylon.BuildCommandRequest(2, 0x42), resp42, resp42.Length, snap42).Success, "42H sentinel decoded");
+            AssertEqual(2, snap42.CellVoltagesMv.Length, "42H keeps fixed 2-slot array");
+            AssertEqual((ushort)0xFFFF, snap42.CellVoltagesMv[1], "42H keeps 0xFFFF slot");
+            AssertTrue(double.IsNaN(snap42.TemperaturesC[0]) && double.IsNaN(snap42.TemperaturesC[1]), "42H 0xFFFF temps become NaN");
+            AssertFalse(snap42.Temperature.HasValue, "42H all-NaN temps do not set avg Temperature");
+            AssertFalse(snap42.Voltage.HasValue, "42H 0xFFFF Voltage not leaked");
+            AssertFalse(snap42.CycleCount.HasValue, "42H 0xFFFF CycleCount not leaked");
+
+            // 63H: signed MaxDisI = -50.0A (0xFE0C), unsigned CV/Cut/MaxChg = 0xFFFF
+            string info63 = "FFFFFFFFFFFFFE0CC0";
+            int lchk63 = (~(((info63.Length >> 8) & 0x0F) + ((info63.Length >> 4) & 0x0F) + (info63.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp63 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk63, info63.Length, info63));
+            MasterTelemetrySnapshot snap63 = new MasterTelemetrySnapshot();
+            AssertTrue(pylon.DecodeResponse(pylon.BuildCommandRequest(2, 0x63), resp63, resp63.Length, snap63).Success, "63H sentinel decoded");
+            AssertFalse(snap63.CVVoltage.HasValue || snap63.CutoffVoltage.HasValue || snap63.MaxChargeCurrent.HasValue, "63H 0xFFFF unsigned params skipped");
+            AssertDoubleEqual(50.0, snap63.MaxDischargeCurrent.Value, 0.01, "63H signed MaxDisI preserved");
+
+            // 47H: 0xFFFF voltage & temp -> 0xFFFF, signed currents i==5,11 preserved
+            StringBuilder sb47 = new StringBuilder("00");
+            for (int i = 0; i < 12; i++) sb47.Append((i == 5 || i == 11) ? "FFFF" : "FFFF");
+            string info47 = sb47.ToString();
+            int lchk47 = (~(((info47.Length >> 8) & 0x0F) + ((info47.Length >> 4) & 0x0F) + (info47.Length & 0x0F)) + 1) & 0x0F;
+            byte[] resp47 = BuildPylonFrame(string.Format("20024600{0:X1}{1:X3}{2}", lchk47, info47.Length, info47));
+            MasterTelemetrySnapshot snap47 = new MasterTelemetrySnapshot();
+            AssertTrue(pylon.DecodeResponse(pylon.BuildCommandRequest(2, 0x47), resp47, resp47.Length, snap47).Success, "47H sentinel decoded");
+            AssertEqual("0xFFFF", snap47.ExtraFields["Pylon47_CellOV_mV"], "47H CellOV 0xFFFF");
+            AssertEqual("0xFFFF", snap47.ExtraFields["Pylon47_ChgHT_C"], "47H ChgHT 0xFFFF");
+            AssertEqual("-0.1", snap47.ExtraFields["Pylon47_MaxChgI_A"], "47H signed MaxChgI -0.1A preserved");
+
+            // JBD 0x03 (SOC=0xFF, 2 NTCs 0x0000/0xFFFF, Hum=0xFF, BalCurr=0xFFFF) + 0x04 all-0xFFFF + 0xFA cells=0xFFFF & signed dis=-0.1A
+            JbdMasterCodec jbd = new JbdMasterCodec();
+            byte[] d03 = new byte[23 + 4 + 9];
+            d03[0] = 0x14; d03[1] = 0xA0; d03[19] = 0xFF; d03[20] = 0x03; d03[21] = 16; d03[22] = 2;
+            d03[23] = 0x00; d03[24] = 0x00; d03[25] = 0xFF; d03[26] = 0xFF;
+            d03[27] = 0xFF; d03[34] = 0xFF; d03[35] = 0xFF;
+            byte[] r03 = JbdChecksum.BuildResponse(0x03, 0x00, d03);
+            MasterTelemetrySnapshot jSnap = new MasterTelemetrySnapshot();
+            AssertTrue(jbd.DecodeResponse(jbd.BuildPollRequest(1, 0, PollProfile.Standard), r03, r03.Length, jSnap).Success, "JBD 0x03 sentinel decoded");
+            AssertFalse(jSnap.SOC.HasValue, "JBD SOC 0xFF skipped");
+            AssertTrue(double.IsNaN(jSnap.TemperaturesC[0]) && double.IsNaN(jSnap.TemperaturesC[1]), "JBD 0x0000/0xFFFF NTC -> NaN");
+            AssertFalse(jSnap.Temperature.HasValue, "JBD all-NaN NTC does not set Temperature");
+            AssertEqual("0xFF", jSnap.ExtraFields["Jbd03_HumidityPct"], "JBD Hum 0xFF");
+            AssertEqual("0xFFFF", jSnap.ExtraFields["Jbd03_BalanceCurr_mA"], "JBD BalCurr 0xFFFF");
+
+            byte[] r04 = JbdChecksum.BuildResponse(0x04, 0x00, new byte[] { 0xFF, 0xFF, 0x00, 0x00 });
+            AssertTrue(jbd.DecodeResponse(jbd.BuildPollRequest(1, 1, PollProfile.Standard), r04, r04.Length, jSnap).Success, "JBD 0x04 invalid cells decoded");
+            AssertFalse(jSnap.ExtraFields.ContainsKey("MaxCellV_mV"), "JBD 0x04 all-invalid does not emit 0-65535");
+
+            byte[] faData = new byte[3 + 16];
+            faData[0] = 0x00; faData[1] = 0x18; faData[2] = 8; // pAddr=24: idx24=FFFF, idx25=FFFF(-0.1A), idx29=FFFF(bitmap), idx30=FFFF(bitmap), idx31=FFFF(invalid cell count)
+            for (int i = 0; i < 16; i++) faData[3 + i] = 0xFF;
+            byte[] rFa = JbdChecksum.BuildResponse(0xFA, 0x00, faData);
+            AssertTrue(jbd.DecodeResponse(jbd.BuildReadParamRequest(24, 8), rFa, rFa.Length, jSnap).Success, "JBD 0xFA sentinel decoded");
+            AssertFalse(jSnap.MaxChargeCurrent.HasValue, "JBD 0xFA idx24=0xFFFF skipped");
+            AssertTrue(jSnap.MaxDischargeCurrent.HasValue, "JBD 0xFA idx25=0xFFFF signed preserved");
+            AssertEqual(2, jSnap.CellCount.Value, "JBD 0xFA idx31=0xFFFF must not overwrite CellCount=2");
+            AssertTrue(jSnap.RawBitmaps.ContainsKey("JbdFA_FuncConfig"), "JBD 0xFA idx29 bitmap preserved");
+        }
+
+        private static void Suite4_VoltronicCvteGrowatt_SentinelAndBounds()
+        {
+            // 1. Voltronic 0x0025: 0x0000/0xFFFF -> NaN (never -273.15), NtcCount=0xFFFF -> 0
+            VoltronicMasterCodec volt = new VoltronicMasterCodec();
+            MasterPollRequest vReq = new MasterPollRequest { TargetId = 1, FunctionCode = 0x03, StartAddress = 0x0025, RegisterCount = 4, FrameBytes = BuildModbusRead(1, 0x03, 0x0025, 4) };
+            byte[] vResp = BuildVoltronicReadResponse(1, new ushort[] { 3, 0x0000, 0xFFFF, 2982 });
+            MasterTelemetrySnapshot vSnap = new MasterTelemetrySnapshot();
+            AssertTrue(volt.DecodeResponse(vReq, vResp, vResp.Length, vSnap).Success, "Voltronic 0x0025 mixed sentinel decoded");
+            AssertTrue(double.IsNaN(vSnap.TemperaturesC[0]) && double.IsNaN(vSnap.TemperaturesC[1]), "Voltronic 0x0000/0xFFFF -> NaN");
+            AssertDoubleEqual(25.05, vSnap.TemperaturesC[2], 0.05, "Voltronic valid probe decoded");
+            AssertDoubleEqual(25.05, vSnap.Temperature.Value, 0.05, "Voltronic avg excludes NaN");
+
+            byte[] vCntBad = BuildVoltronicReadResponse(1, new ushort[] { 0xFFFF, 2982 });
+            MasterTelemetrySnapshot vSnapBad = new MasterTelemetrySnapshot();
+            AssertTrue(volt.DecodeResponse(vReq, vCntBad, vCntBad.Length, vSnapBad).Success, "Voltronic NtcCount=0xFFFF safe");
+            AssertTrue(vSnapBad.TemperaturesC == null, "Voltronic NtcCount=0xFFFF yields no bogus temps");
+
+            // 2. CVTE: NtcCount=0xFFFF safe, -1C (0xFFFF) & -0.01A (0xFFFF) NOT filtered!
+            CvteMasterCodec cvte = new CvteMasterCodec();
+            MasterPollRequest cReqNtc = new MasterPollRequest { TargetId = 1, FunctionCode = 0x03, StartAddress = 0x0060, RegisterCount = 7, FrameBytes = BuildModbusRead(1, 0x03, 0x0060, 7) };
+            byte[] cRespNtc = BuildStandardModbusReadResponse(1, 0x03, new ushort[] { 0xFFFF, 0xFFFF, 25, 25, 0xFFFF, 25, 25 });
+            MasterTelemetrySnapshot cSnap = new MasterTelemetrySnapshot();
+            AssertTrue(cvte.DecodeResponse(cReqNtc, cRespNtc, cRespNtc.Length, cSnap).Success, "CVTE 0x0060 NtcCount=0xFFFF safe");
+            AssertTrue(cSnap.TemperaturesC == null, "CVTE NtcCount=0xFFFF does not fabricate 10 NTCs");
+            AssertEqual("-1", cSnap.ExtraFields["EnvTemp_C"], "CVTE EnvTemp -1C preserved");
+
+            MasterPollRequest cReqCore = new MasterPollRequest { TargetId = 1, FunctionCode = 0x03, StartAddress = 0x0020, RegisterCount = 4, FrameBytes = BuildModbusRead(1, 0x03, 0x0020, 4) };
+            byte[] cRespCore = BuildStandardModbusReadResponse(1, 0x03, new ushort[] { 0x0060, 5200, 0xFFFF, 0xFFFF });
+            AssertTrue(cvte.DecodeResponse(cReqCore, cRespCore, cRespCore.Length, cSnap).Success, "CVTE core -0.01A/-1C decoded");
+            AssertDoubleEqual(-0.01, cSnap.Current.Value, 0.0001, "CVTE -0.01A preserved");
+            AssertDoubleEqual(-1.0, cSnap.Temperature.Value, 0.01, "CVTE -1C preserved");
+
+            // 3. Growatt 0x0071: trims trailing 0 only, preserves middle 0 slot
+            GrowattMasterCodec grow = new GrowattMasterCodec();
+            MasterPollRequest gReq = new MasterPollRequest { TargetId = 1, FunctionCode = 0x03, StartAddress = 0x0071, RegisterCount = 5, FrameBytes = BuildModbusRead(1, 0x03, 0x0071, 5) };
+            byte[] gResp = BuildStandardModbusReadResponse(1, 0x03, new ushort[] { 3300, 0, 3310, 0, 0 });
+            MasterTelemetrySnapshot gSnap = new MasterTelemetrySnapshot();
+            AssertTrue(grow.DecodeResponse(gReq, gResp, gResp.Length, gSnap).Success, "Growatt 0x0071 decoded");
+            AssertEqual(3, gSnap.CellVoltagesMv.Length, "Growatt trims trailing 0s -> length 3");
+            AssertEqual((ushort)0, gSnap.CellVoltagesMv[1], "Growatt preserves middle 0 slot without shifting");
+
+            // 4. CaptureReportExporter Markdown: NaN temp -> --, invalid cell -> -- / 未支持
+            MasterTelemetrySnapshot expSnap = new MasterTelemetrySnapshot { ProtocolName = "PYLONTECH (RS485 ASCII)", CellVoltagesMv = new ushort[] { 3300, 0xFFFF }, TemperaturesC = new double[] { double.NaN, 25.0 } };
+            string md = CaptureReportExporter.ExportMarkdown(new CaptureReportContext { Snapshot = expSnap });
+            AssertNotContains(md, "NaN", "ExportMarkdown never outputs literal NaN");
+            AssertContains(md, "| Cell #2 | -- | -- | 未支持 |", "ExportMarkdown marks 0xFFFF cell as 未支持");
+            AssertContains(md, "| Temp #1 | -- |", "ExportMarkdown formats NaN temp as --");
+        }
+
+        private static void Suite5_DashboardFieldCatalog_And_RefactoredMasterDashboard()
+        {
+            // 1. FormatPylonModuleCode 4 branches
+            AssertEqual("未支持(0xFFFF)", DashboardFieldCatalog.FormatPylonModuleCode("FFFF"), "Mod FFFF");
+            AssertEqual("组3·包4 (0x0034)", DashboardFieldCatalog.FormatPylonModuleCode("0034"), "Mod 0034");
+            AssertEqual("单组·包2 (0x0002)", DashboardFieldCatalog.FormatPylonModuleCode("0002"), "Mod 0002");
+            AssertEqual("组1·包2 (0x0102)", DashboardFieldCatalog.FormatPylonModuleCode("0102"), "Mod 0102");
+
+            // 2. 32-bit Jbd03_Balance & 7th-protocol suffix fallback & negative CVTE not marked IsUnsupported
+            MasterTelemetrySnapshot catSnap = new MasterTelemetrySnapshot { ProtocolName = "CVTE (Modbus RTU)" };
+            catSnap.RawBitmaps["Jbd03_Balance"] = "0x80000001";
+            catSnap.ExtraFields["CustomProbe_C"] = "28.5";
+            catSnap.ExtraFields["Pylon61_Volt_mV"] = "0xFFFF";
+            catSnap.RawRegisters["0x0023"] = 0xFFFF; // CVTE -1C
+            List<DashboardDetailRow> rows = DashboardFieldCatalog.BuildDetailRows(catSnap);
+            bool foundBal = false, foundFb = false, foundUnsup = false, foundCvteNeg = false;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].RowKey == "B:Jbd03_Balance") { foundBal = true; AssertContains(rows[i].DisplayValue, "#1, #32", "32-bit balance bits"); }
+                if (rows[i].RowKey == "E:CustomProbe_C") { foundFb = true; AssertEqual("温度与热管理", rows[i].Group, "Suffix _C group"); AssertEqual("28.5 °C", rows[i].DisplayValue, "Suffix _C unit"); }
+                if (rows[i].RowKey == "E:Pylon61_Volt_mV") { foundUnsup = true; AssertTrue(rows[i].IsUnsupported, "0xFFFF marked IsUnsupported"); }
+                if (rows[i].RowKey == "R:0x0023") { foundCvteNeg = true; AssertFalse(rows[i].IsUnsupported, "CVTE 0xFFFF (-1C) not marked IsUnsupported"); }
+            }
+            AssertTrue(foundBal && foundFb && foundUnsup && foundCvteNeg, "All catalog row checks hit");
+
+            // 3. MasterDashboardControl 4-Tab, 0xFFFF cell slot, deduplicated temps, Tab3 filter & SyncGridRows reorder
+            using (MasterDashboardControl dash = new MasterDashboardControl())
+            {
+                AssertEqual(4, dash.LatencyRowCount, "Tab 4 LatencyRowCount == 4");
+                MasterTelemetrySnapshot s = new MasterTelemetrySnapshot
+                {
+                    ProtocolName = "SHENGYANG (RS485 V1.30)",
+                    TargetId = 1,
+                    SuccessfulFrames = 5,
+                    Voltage = 52.8,
+                    Current = 10.0,
+                    SOC = 80.0,
+                    Temperature = 26.0,
+                    CellVoltagesMv = new ushort[] { 3300, 0xFFFF, 3300 },
+                    TemperaturesC = new double[] { 27.0, 25.0, 30.0 }
+                };
+                s.ExtraFields["EnvTemp_C"] = "24.0";
+                s.ExtraFields["Pylon61_Volt_mV"] = "0xFFFF";
+                s.ExtraFields["Z_Extra_A"] = "12.3";
+                s.ExtraFields["A_Extra_A"] = "4.5";
+
+                dash.UpdateData(s, new LatencyStatsSnapshot());
+                AssertEqual(3, dash.CellRowCount, "Fixed 3 cell rows including 0xFFFF slot");
+                AssertEqual(4, dash.TempRowCount, "Shengyang 3 named + EnvTemp == 4");
+                System.Windows.Forms.DataGridView cellGrid = FindGridByFirstHeader(dash, "节号");
+                AssertEqual("0", cellGrid.Rows[0].Cells[2].Value.ToString(), "Cell delta 0 normalized without +/-");
+                AssertEqual("未支持", cellGrid.Rows[1].Cells[3].Value.ToString(), "Invalid cell marked 未支持");
+
+                // Default D2 hideUnsupported = true hides Pylon61_Volt_mV (3 visible of 4 total)
+                AssertEqual(3, dash.RawRowCount, "Tab 3 hides 1 unsupported item by default");
+                AssertContains(dash.DetailCountText, "已隐藏 1 项", "DetailCountText reports hidden count");
+                dash.SetDetailFilter("全部分组", "", false);
+                AssertEqual(4, dash.RawRowCount, "Tab 3 shows all 4 items when hideUnsupported=false");
+                dash.SetDetailFilter("温度与热管理", "环境", true);
+                AssertEqual(1, dash.RawRowCount, "Tab 3 group + keyword filter");
+                dash.SetDetailFilter("全部分组", "", true);
+
+                // SyncGridRows order preservation when inserting a new earlier key
+                MasterTelemetrySnapshot sReordered = s.Clone();
+                sReordered.ExtraFields["00_First_A"] = "1.0";
+                dash.UpdateData(sReordered, new LatencyStatsSnapshot());
+                System.Windows.Forms.DataGridView rawGrid = FindGridByFirstHeader(dash, "分组");
+                AssertEqual("00_First_A", rawGrid.Rows[0].Cells[1].Value.ToString(), "SyncGridRows inserts earlier key at exact sorted index");
+            }
+
+            // 4. TelemetryVersion increments on ResetTelemetryAndStats & ExecuteTransaction
+            MasterPollingEngine eng = new MasterPollingEngine();
+            long v0 = eng.TelemetryVersion;
+            eng.ResetTelemetryAndStats();
+            AssertTrue(eng.TelemetryVersion > v0, "TelemetryVersion increments on ResetTelemetryAndStats");
         }
     }
 }

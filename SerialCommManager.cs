@@ -1632,7 +1632,7 @@ namespace BMS_Protocol_Simulator
                             }
                             else
                             {
-                                _masterEngine.DrainUnsolicitedBusNoise(masterTransport, activeCodec.ProtocolName, TargetSlaveId, onMasterCapture);
+                                _masterEngine.DrainUnsolicitedBusNoise(masterTransport, activeCodec.ProtocolName, ResolveEffectiveMasterTargetId(activeCodec, TargetSlaveId), onMasterCapture);
                             }
 
                             // 2.5 逆变器链路健康度诊断与 BMS 失联保护超时判定
@@ -1641,7 +1641,7 @@ namespace BMS_Protocol_Simulator
                                 if (!IsBmsLost)
                                 {
                                     IsBmsLost = true;
-                                    RaiseStatusChanged(string.Format("⚠️ [主机模式] BMS 失联警告: 目标 ID:{0} 超过 {1:F1}s 无应答", TargetSlaveId, swLastMasterRx.ElapsedMilliseconds / 1000.0));
+                                    RaiseStatusChanged(string.Format("⚠️ [主机模式] BMS 失联警告: 目标 ID:{0} 超过 {1:F1}s 无应答", ResolveEffectiveMasterTargetId(activeCodec, TargetSlaveId), swLastMasterRx.ElapsedMilliseconds / 1000.0));
                                 }
                             }
 
@@ -1671,6 +1671,11 @@ namespace BMS_Protocol_Simulator
             {
                 EndHighResTimer(highResActive);
             }
+        }
+
+        private static byte ResolveEffectiveMasterTargetId(IMasterProtocolCodec codec, byte targetId)
+        {
+            return (codec is PylontechMasterCodec) ? PylontechMasterCodec.ResolveEffectiveAdr(targetId) : targetId;
         }
     }
 }
